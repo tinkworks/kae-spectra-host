@@ -93,6 +93,12 @@ jobs:
         run: cargo fmt --check
       - if: ${{ !inputs.test }}
         run: cargo clippy --locked --all-targets --profile ci -- -D warnings
+      # The macOS glue (src/darwin.rs, src/sys.rs) compiles on no runner here: lint it for macOS too.
+      # The logic it calls is tested on Linux; the live tests on macOS run on a developer's Mac.
+      - if: ${{ !inputs.test }}
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo clippy --locked --all-targets --profile ci --target aarch64-apple-darwin -- -D warnings
       # A filter that matches no test fails the run.
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:

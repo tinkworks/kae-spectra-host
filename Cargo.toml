@@ -9,10 +9,12 @@ repository = "https://github.com/tinkworks/kae-spectra-host"
 publish = false
 
 [dependencies]
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+# The system calls: Mach, sysctl and getloadavg on macOS, sysconf on Linux. Only in src/sys.rs.
+libc = { version = "0.2.192", default-features = false }
 
 [lints.rust]
-unsafe_code = "forbid"
+# `deny`, not `forbid`: src/sys.rs, the one module of FFI, allows it.
+unsafe_code = "deny"
 unused_must_use = "deny"
 unreachable_pub = "warn"
 
