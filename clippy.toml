@@ -1,5 +1,5 @@
 # Keep in step with `rust-version` in Cargo.toml.
-msrv = "1.100"
+msrv = "1.99"
 allow-unwrap-in-tests = true
 disallowed-methods = [
     { path = "std::thread::sleep", reason = "wait on the event, not on time" },
