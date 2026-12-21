@@ -7,12 +7,17 @@ The host's CPU load for macOS and Linux: busy and idle time per core, from `host
 - Work on a branch and open a pull request. Never push to `main`.
 - A check answers in under a second. Work grows with the change or the named target, never with the
   size of the repository.
-- Never report success for work that didn't happen: no match, no input or an unreadable file is an
-  error with its own exit code.
+- Never report success for work that didn't happen: a table that can't be read or is of an unexpected
+  shape is an `Error`, never fewer cores. Only `busy_since` leaves a core out, and counts it (README).
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
-- No `unsafe`.
-- Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
+- `unsafe` only in `src/sys.rs`, the FFI, each block with a `SAFETY:` comment; the crate denies it
+  everywhere else.
+- What the kernel gives is read with checked math (`#![deny(clippy::arithmetic_side_effects)]`) by
+  pure code that compiles and is tested on every platform: `src/procstat.rs`, `src/ticks.rs`. Only the
+  glue is gated by `target_os`.
+- Unit tests live in the module; `src/live.rs` reads this host's counters and checks them against wall
+  time, `available_parallelism` and the CPU its own threads spin. Tests write only under
   `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.
 
@@ -20,7 +25,11 @@ The host's CPU load for macOS and Linux: busy and idle time per core, from `host
 
 ```bash
 cargo fmt --check && cargo lint && cargo t
+cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings  # on a Mac: the Linux glue
 ```
+
+CI runs on Linux only and lints the macOS glue with `--target aarch64-apple-darwin`; the live tests on
+macOS run where a change to `src/darwin.rs` or `src/sys.rs` is made, on a Mac.
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
 shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and
@@ -36,4 +45,10 @@ until you find the one that broke it, then fix forward:
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
 
+## Map
+
+- `src/lib.rs`: `cpu_times`, `CpuTimes`, `Times`, `busy_since`, `BusyCores`, `cores`, `load_average`.
+- `src/darwin.rs`, `src/linux.rs`: the counters on each platform; `src/sys.rs`: the system calls.
+- `src/procstat.rs`: `/proc/stat` and `/proc/loadavg`; `src/ticks.rs`: ticks to time, and busy cores.
+- `examples/sample_cost.rs`: what a sample costs (README).
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
