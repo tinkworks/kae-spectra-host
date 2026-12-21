@@ -1,6 +1,6 @@
 [package]
 name = "kae-spectra-host"
-description = "The host's CPU load for macOS and Linux: busy and idle time per core, from host_processor_info and /proc/stat."
+description = "The host's CPU load and memory for macOS and Linux: busy and idle time per core, and the memory available."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"

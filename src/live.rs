@@ -1,12 +1,12 @@
 //! Live tests: this host's counters, checked against wall time, the core count std gives and the CPU
-//! this process spends.
+//! this process spends; its memory, checked against `sysconf` and the memory this process touches.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::sys::own;
-use crate::{CpuTimes, cores, cpu_times, load_average};
+use crate::{CpuTimes, cores, cpu_times, load_average, memory};
 
 /// Waits until `wall` has passed: the time is what these tests measure.
 fn wait(wall: Duration) {
@@ -127,4 +127,103 @@ fn the_load_average_is_three_finite_numbers() {
     for v in [l.one, l.five, l.fifteen] {
         assert!(v.is_finite() && v >= 0.0, "{l:?}");
     }
+}
+
+#[test]
+fn the_memory_parts_fit_in_the_total() {
+    let m = memory().unwrap();
+    // hw.memsize and MemTotal are what sysconf's physical pages add up to.
+    assert_eq!(m.total, own::physical_memory(), "{m:?}");
+    let (available, free) = (m.available.unwrap(), m.free.unwrap());
+    // Free pages are part of what is available.
+    assert!(free <= available && available <= m.total, "{m:?}");
+    for part in [m.inactive, m.compressed] {
+        assert!(part.is_none_or(|p| p <= m.total), "{m:?}");
+    }
+    assert_eq!(m.wired, None);
+    assert!(m.swap_used.is_some(), "{m:?}");
+    if cfg!(target_os = "macos") {
+        // Only the live sysctls are read: host_statistics64's parts are left out.
+        assert_eq!((m.inactive, m.compressed), (None, None), "{m:?}");
+    } else {
+        assert!(m.inactive.is_some(), "{m:?}");
+    }
+}
+
+/// One reading for the test below: `available`, and on Linux the free pages on the per-CPU lists.
+///
+/// Linux keeps freed pages on a list per CPU before they go back to the buddy allocator, and
+/// `MemFree` and `MemAvailable` count only the buddy's. Since Linux 6.7 the kernel grows a list
+/// while one CPU frees many pages (`mm/page_alloc.c`, `zone_highsize` and the PCP high auto-tuning),
+/// so after a 512 MiB munmap most of it can sit there for seconds, and the next faults take it back
+/// from there without lowering `MemFree`. That is what CI's ubuntu-26.04 runner showed (run
+/// 50732488126: fell and rose by (464, 125), (125, 228), (393, 94) MiB); it was reasoned from the
+/// kernel, not reproduced on Linux. `/proc/zoneinfo` prints each list's `count:`, so the test adds
+/// it: available plus those pages is what moves by the block.
+///
+/// macOS's `vm.page_*` sysctls are live, so the readings follow one another with no wait. (With
+/// `host_statistics64`, rate-limited for an unentitled process, this test failed 10 of 10 when run
+/// alone: rapid calls got the counts of a call before.)
+struct Reading {
+    available: i128,
+    on_cpu_lists: i128,
+}
+
+impl Reading {
+    fn take() -> Self {
+        let m = memory().expect("memory");
+        let available = m.available.expect("available is read");
+        assert!(available <= m.total && m.free.is_some_and(|f| f <= available), "{m:?}");
+        let on_cpu_lists = if cfg!(target_os = "linux") {
+            let zoneinfo = std::fs::read_to_string("/proc/zoneinfo").expect("/proc/zoneinfo");
+            let pages = cpu_list_pages(&zoneinfo).expect("/proc/zoneinfo has per-CPU counts");
+            i128::from(pages) * i128::from(own::page_size())
+        } else {
+            0
+        };
+        Self { available: i128::from(available), on_cpu_lists }
+    }
+
+    fn sum(&self) -> i128 {
+        self.available + self.on_cpu_lists
+    }
+}
+
+/// The pages on every zone's per-CPU free lists: the sum of `/proc/zoneinfo`'s `count:` lines, one
+/// under `pagesets` for each CPU. `None` when there is none or one isn't a number.
+fn cpu_list_pages(zoneinfo: &str) -> Option<u64> {
+    let mut counts = zoneinfo.lines().filter_map(|l| l.trim_start().strip_prefix("count:")).peekable();
+    counts.peek()?;
+    counts.map(|n| n.trim().parse::<u64>().ok()).sum()
+}
+
+#[test]
+fn the_per_cpu_counts_of_zoneinfo_add_up() {
+    let zoneinfo = "Node 0, zone   Normal\n  pages free     1000\n        min      10\n  pagesets\n    cpu: 0\n              count: 63\n              high:  378\n              batch: 63\n  vm stats threshold: 24\n    cpu: 1\n              count: 7\n              high:  378\nNode 0, zone  DMA32\n  pagesets\n    cpu: 0\n              count: 2\n";
+    assert_eq!(cpu_list_pages(zoneinfo), Some(72));
+    assert_eq!(cpu_list_pages("Node 0, zone   Normal\n  pages free     1000\n"), None);
+    assert_eq!(cpu_list_pages("    cpu: 0\n              count: x\n"), None);
+}
+
+#[test]
+fn touching_512_mib_lowers_available_by_about_that_and_freeing_it_gives_it_back() {
+    const MIB: i128 = 1 << 20;
+    const SIZE: usize = 512 << 20;
+    // Other processes on the host take and give back memory meanwhile: a few tries, each well under
+    // a second, and the first inside the band passes. Every try is printed when none does, with `available` alone beside it.
+    let mut tries = Vec::new();
+    for _ in 0..3 {
+        let before = Reading::take();
+        let block = own::Touched::new(SIZE);
+        let during = Reading::take();
+        drop(block);
+        let after = Reading::take();
+        let (fell, rose) = ((before.sum() - during.sum()) / MIB, (after.sum() - during.sum()) / MIB);
+        if (256..=768).contains(&fell) && (256..=768).contains(&rose) {
+            return;
+        }
+        let raw = ((before.available - during.available) / MIB, (after.available - during.available) / MIB);
+        tries.push(((fell, rose), raw));
+    }
+    panic!("available plus per-CPU free pages fell and rose by (MiB), available alone beside it: {tries:?}, not about 512");
 }

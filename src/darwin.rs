@@ -1,8 +1,8 @@
 //! macOS: each processor's ticks from `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`, the load from
-//! `getloadavg`.
+//! `getloadavg`, the memory from the live `vm.page_*` sysctls (src/vmstat.rs).
 
 use crate::ticks::{Counters, IDLE, NICE, SYSTEM, Ticks, USER, Width};
-use crate::{Error, LoadAverage, sys};
+use crate::{Error, LoadAverage, Memory, sys, vmstat};
 
 /// The host's total (the sum over processors) and every processor's counters, by processor index.
 pub(crate) fn counters() -> Result<(Ticks, Counters), Error> {
@@ -31,4 +31,15 @@ pub(crate) fn counters() -> Result<(Ticks, Counters), Error> {
 pub(crate) fn load_average() -> Result<LoadAverage, Error> {
     let [one, five, fifteen] = sys::loadavg().ok_or(Error::System("getloadavg"))?;
     Ok(LoadAverage { one, five, fifteen })
+}
+
+pub(crate) fn memory() -> Result<Memory, Error> {
+    let page = sys::page_size().map_err(|code| Error::Mach { call: "host_page_size", code })?;
+    let pages = vmstat::Pages {
+        free: sys::page_count(c"vm.page_free_count"),
+        external: sys::page_count(c"vm.page_pageable_external_count"),
+        purgeable: sys::page_count(c"vm.page_purgeable_count"),
+    };
+    let total = sys::memsize().ok_or(Error::System("sysctl hw.memsize"))?;
+    vmstat::memory(&pages, page, total, sys::swap_used()).map_err(|reason| Error::Parse { file: "the vm.page_* sysctls", reason })
 }
