@@ -1,24 +1,25 @@
 use std::{fmt, io};
 
-/// Why the CPU times, the core count or the load average could not be read.
+/// Why the CPU times, the core count, the load average or the memory could not be read.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// A file under `/proc` could not be read.
     Read {
-        /// `/proc/stat` or `/proc/loadavg`.
+        /// `/proc/stat`, `/proc/loadavg` or `/proc/meminfo`.
         file: &'static str,
         /// What the read returned.
         source: io::Error,
     },
-    /// A file under `/proc` did not have the expected shape.
+    /// A file under `/proc`, or the counts of a Mach call, did not have the expected shape.
     Parse {
-        /// `/proc/stat` or `/proc/loadavg`.
+        /// `/proc/stat`, `/proc/loadavg`, `/proc/meminfo`, or the call (`host_statistics64`).
         file: &'static str,
         /// What was wrong.
         reason: &'static str,
     },
-    /// A Mach call returned an error (`host_processor_info`), or a shape this crate doesn't read.
+    /// A Mach call returned an error (`host_processor_info`, `host_statistics64`, `host_page_size`), or
+    /// a shape this crate doesn't read.
     Mach {
         /// The call.
         call: &'static str,
@@ -38,7 +39,7 @@ impl fmt::Display for Error {
             Self::Parse { file, reason } => write!(f, "parsing {file}: {reason}"),
             Self::Mach { call, code } => write!(f, "{call} failed: kern_return_t {code}"),
             Self::System(name) => write!(f, "{name} gave no usable value"),
-            Self::Unsupported => f.write_str("the CPU load is read on macOS and Linux only"),
+            Self::Unsupported => f.write_str("the CPU load and memory are read on macOS and Linux only"),
         }
     }
 }

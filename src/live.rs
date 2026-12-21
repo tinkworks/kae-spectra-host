@@ -1,12 +1,12 @@
 //! Live tests: this host's counters, checked against wall time, the core count std gives and the CPU
-//! this process spends.
+//! this process spends; its memory, checked against `sysconf` and the memory this process touches.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::sys::own;
-use crate::{CpuTimes, cores, cpu_times, load_average};
+use crate::{CpuTimes, Memory, cores, cpu_times, load_average, memory};
 
 /// Waits until `wall` has passed: the time is what these tests measure.
 fn wait(wall: Duration) {
@@ -127,4 +127,47 @@ fn the_load_average_is_three_finite_numbers() {
     for v in [l.one, l.five, l.fifteen] {
         assert!(v.is_finite() && v >= 0.0, "{l:?}");
     }
+}
+
+#[test]
+fn the_memory_parts_fit_in_the_total() {
+    let m = memory().unwrap();
+    // hw.memsize and MemTotal are what sysconf's physical pages add up to.
+    assert_eq!(m.total, own::physical_memory(), "{m:?}");
+    assert!(m.available <= m.total && m.free <= m.total, "{m:?}");
+    for part in [m.inactive, m.wired, m.compressed] {
+        assert!(part.is_none_or(|p| p <= m.total), "{m:?}");
+    }
+    if cfg!(target_os = "macos") {
+        // Free pages are part of what is available; every part is read.
+        assert!(m.free <= m.available, "{m:?}");
+        assert!([m.inactive, m.wired, m.compressed, m.swap_used].iter().all(Option::is_some), "{m:?}");
+        assert!(m.wired.unwrap() > 0);
+    } else {
+        assert_eq!(m.wired, None);
+        assert!(m.inactive.is_some() && m.swap_used.is_some(), "{m:?}");
+    }
+}
+
+#[test]
+fn touching_512_mib_lowers_available_by_about_that_and_freeing_it_gives_it_back() {
+    const MIB: i128 = 1 << 20;
+    const SIZE: usize = 512 << 20;
+    let available = || i128::from(memory().map(|m: Memory| m.available).unwrap());
+    // Other processes on the host take and give back memory meanwhile: a few tries, each well under
+    // a second, and the first inside the band passes. Every try is printed when none does.
+    let mut tries = Vec::new();
+    for _ in 0..3 {
+        let before = available();
+        let block = own::Touched::new(SIZE);
+        let during = available();
+        drop(block);
+        let after = available();
+        let (fell, rose) = ((before - during) / MIB, (after - during) / MIB);
+        if (256..=768).contains(&fell) && (256..=768).contains(&rose) {
+            return;
+        }
+        tries.push((fell, rose));
+    }
+    panic!("available fell and rose by (MiB) {tries:?}, not about 512");
 }

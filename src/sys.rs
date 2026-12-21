@@ -2,6 +2,9 @@
 //! `unsafe`. Each wrapper is safe to call and returns plain values.
 #![expect(unsafe_code, reason = "the FFI boundary: Mach, sysctl and getloadavg on macOS, sysconf on both")]
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+
 #[cfg(target_os = "macos")]
 pub(crate) use darwin::*;
 #[cfg(target_os = "linux")]
@@ -17,13 +20,18 @@ pub(crate) fn online_cores() -> Option<u64> {
 #[cfg(target_os = "macos")]
 mod darwin {
     use std::ffi::{c_int, c_void};
-    use std::mem::size_of;
+    use std::mem::{MaybeUninit, offset_of, size_of};
     use std::sync::OnceLock;
+
+    use super::{AtomicU64, cached};
+    use crate::vmstat::Pages;
 
     unsafe extern "C" {
         /// libc deprecates its own copies of these for the `mach2` crate.
         fn mach_host_self() -> libc::mach_port_t;
         static mach_task_self_: libc::mach_port_t;
+        /// libc has no copy.
+        fn host_page_size(host: libc::host_t, out: *mut libc::vm_size_t) -> libc::kern_return_t;
     }
 
     /// The host port, asked once: each `mach_host_self` call adds a reference to the send right.
@@ -87,17 +95,85 @@ mod darwin {
     }
 
     /// The scheduler's ticks a second (`kern.clockrate`'s `hz`, 100 on Apple Silicon and Intel), the
-    /// unit of `cpu_ticks`. Read once; `None` if the sysctl fails or gives no positive rate.
+    /// unit of `cpu_ticks`. Read once it succeeds; `None` if the sysctl fails or gives no positive
+    /// rate, and asked again on the next call.
     pub(crate) fn hz() -> Option<u64> {
-        static HZ: OnceLock<Option<u64>> = OnceLock::new();
-        *HZ.get_or_init(|| {
-            let mut mib = [libc::CTL_KERN, libc::KERN_CLOCKRATE];
+        static HZ: AtomicU64 = AtomicU64::new(0);
+        cached(&HZ, || {
             let mut info = ClockInfo { hz: 0, tick: 0, tickadj: 0, stathz: 0, profhz: 0 };
-            let mut len: libc::size_t = size_of::<ClockInfo>();
-            // SAFETY: `mib` holds 2 valid ints; `info` is a writable struct clockinfo of `len` bytes and
-            // the kernel writes at most that; nothing is set (null new value, size 0).
-            let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 2, (&raw mut info).cast::<c_void>(), &raw mut len, std::ptr::null_mut(), 0) };
-            (rc == 0 && len == size_of::<ClockInfo>()).then(|| u64::try_from(info.hz).ok()).flatten().filter(|&hz| hz > 0)
+            sysctl(&mut [libc::CTL_KERN, libc::KERN_CLOCKRATE], &mut info).then(|| u64::try_from(info.hz).ok()).flatten()
+        })
+    }
+
+    /// Reads the sysctl `mib` into `out`; `true` if it succeeded and wrote exactly `size_of::<T>()`
+    /// bytes. `T` is a plain struct of integers (or one integer), the type the kernel writes there.
+    fn sysctl<T>(mib: &mut [c_int], out: &mut T) -> bool {
+        let Ok(depth) = libc::c_uint::try_from(mib.len()) else { return false };
+        let mut len: libc::size_t = size_of::<T>();
+        // SAFETY: `mib` holds `depth` valid ints; `out` is a writable `T` of `len` bytes and the kernel
+        // writes at most that, of a type made only of integers; nothing is set (null new value, size 0).
+        let rc = unsafe {
+            libc::sysctl(mib.as_mut_ptr(), depth, std::ptr::from_mut(out).cast::<c_void>(), &raw mut len, std::ptr::null_mut(), 0)
+        };
+        rc == 0 && len == size_of::<T>()
+    }
+
+    /// Physical memory in bytes (`hw.memsize`).
+    pub(crate) fn memsize() -> Option<u64> {
+        let mut v = 0_u64;
+        sysctl(&mut [libc::CTL_HW, libc::HW_MEMSIZE], &mut v).then_some(v).filter(|&v| v > 0)
+    }
+
+    /// Swap in use in bytes (`vm.swapusage`'s `xsu_used`): 0 when nothing is swapped out.
+    pub(crate) fn swap_used() -> Option<u64> {
+        let mut v = libc::xsw_usage { xsu_total: 0, xsu_avail: 0, xsu_used: 0, xsu_pagesize: 0, xsu_encrypted: 0 };
+        sysctl(&mut [libc::CTL_VM, libc::VM_SWAPUSAGE], &mut v).then_some(v.xsu_used)
+    }
+
+    /// The size of the pages `host_statistics64` counts (`host_page_size`, 16 KiB on Apple Silicon).
+    /// Read once it succeeds; `Err` holds the `kern_return_t`, or -1 for a size of 0.
+    pub(crate) fn page_size() -> Result<u64, c_int> {
+        static PAGE: AtomicU64 = AtomicU64::new(0);
+        let mut code = -1;
+        cached(&PAGE, || {
+            let mut size: libc::vm_size_t = 0;
+            // SAFETY: `size` is a valid, writable vm_size_t, the one out-parameter.
+            code = unsafe { host_page_size(host(), &raw mut size) };
+            (code == libc::KERN_SUCCESS).then(|| u64::try_from(size).ok()).flatten()
+        })
+        .ok_or(if code == libc::KERN_SUCCESS { -1 } else { code })
+    }
+
+    /// The page counts of `host_statistics64(HOST_VM_INFO64)`. `Err` holds the failed call's
+    /// `kern_return_t`, or -1 for an answer too short to hold them (a kernel before macOS 10.9).
+    pub(crate) fn vm_pages() -> Result<Pages, c_int> {
+        let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: `stats` is a zeroed, writable vm_statistics64 of `count` integer_t, the size the kernel
+        // is told; it writes at most that many and sets `count` to how many it wrote.
+        let kr = unsafe { libc::host_statistics64(host(), libc::HOST_VM_INFO64, stats.as_mut_ptr().cast(), &raw mut count) };
+        if kr != libc::KERN_SUCCESS {
+            return Err(kr);
+        }
+        // The fields read end with internal_page_count, in the struct since macOS 10.9 (revision 1).
+        let needed = offset_of!(libc::vm_statistics64, total_uncompressed_pages_in_compressor) / size_of::<libc::integer_t>();
+        if usize::try_from(count).map_or(true, |c| c < needed) {
+            return Err(-1);
+        }
+        // SAFETY: the struct was zeroed, so every field is initialized whatever the kernel wrote; it
+        // holds only integers.
+        let s = unsafe { stats.assume_init() };
+        Ok(Pages {
+            free: u64::from(s.free_count),
+            active: u64::from(s.active_count),
+            inactive: u64::from(s.inactive_count),
+            speculative: u64::from(s.speculative_count),
+            throttled: u64::from(s.throttled_count),
+            wired: u64::from(s.wire_count),
+            purgeable: u64::from(s.purgeable_count),
+            external: u64::from(s.external_page_count),
+            internal: u64::from(s.internal_page_count),
+            compressor: u64::from(s.compressor_page_count),
         })
     }
 
@@ -112,12 +188,13 @@ mod darwin {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::sync::OnceLock;
+    use super::{AtomicU64, cached};
 
-    /// Clock ticks a second (`_SC_CLK_TCK`, `USER_HZ`), the unit of `/proc/stat`'s counters.
+    /// Clock ticks a second (`_SC_CLK_TCK`, `USER_HZ`), the unit of `/proc/stat`'s counters. Read once
+    /// it succeeds, asked again after a failure.
     pub(crate) fn clock_ticks_per_second() -> Option<u64> {
-        static HZ: OnceLock<Option<u64>> = OnceLock::new();
-        *HZ.get_or_init(|| {
+        static HZ: AtomicU64 = AtomicU64::new(0);
+        cached(&HZ, || {
             // SAFETY: sysconf takes any name and returns -1 for one it doesn't know.
             let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
             u64::try_from(v).ok().filter(|&v| v > 0)
@@ -125,10 +202,66 @@ mod linux {
     }
 }
 
+/// `cache`'s value once `read` gave one: a positive number. A `None` (or 0) is not kept, so the next
+/// call asks again; two threads may both ask the first time, and they get the same answer.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cached(cache: &AtomicU64, read: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    match cache.load(Ordering::Relaxed) {
+        0 => {
+            let v = read().filter(|&v| v > 0)?;
+            cache.store(v, Ordering::Relaxed);
+            Some(v)
+        }
+        v => Some(v),
+    }
+}
+
 /// The calling process as libc sees it, for the live tests to compare with.
 #[cfg(test)]
 pub(crate) mod own {
     use std::time::Duration;
+
+    /// Anonymous memory this process maps and writes, unmapped on drop: mmap and munmap directly, so
+    /// that the pages go back to the kernel at once and no allocator keeps them for the next request
+    /// (macOS's malloc does).
+    pub(crate) struct Touched {
+        addr: *mut libc::c_void,
+        len: usize,
+    }
+
+    impl Touched {
+        /// Maps `len` bytes and writes one byte in every 4 KiB, so each page (4 or 16 KiB) is resident.
+        pub(crate) fn new(len: usize) -> Self {
+            // SAFETY: a new private anonymous mapping at an address the kernel picks; no file, no fixed
+            // address, so nothing else in this process is touched.
+            let addr = unsafe {
+                libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
+            };
+            assert_ne!(addr, libc::MAP_FAILED, "mmap of {len} bytes");
+            // SAFETY: the mapping is `len` bytes, readable and writable, and this struct owns it until drop.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(addr.cast::<u8>(), len) };
+            for (i, b) in bytes.iter_mut().enumerate().step_by(4096) {
+                *b = u8::try_from(i >> 12 & 0x7f).expect("7 bits") | 1;
+            }
+            std::hint::black_box(bytes);
+            Self { addr, len }
+        }
+    }
+
+    impl Drop for Touched {
+        fn drop(&mut self) {
+            // SAFETY: `addr` and `len` are the mapping `new` made, unmapped once, here.
+            let rc = unsafe { libc::munmap(self.addr, self.len) };
+            assert_eq!(rc, 0, "munmap");
+        }
+    }
+
+    /// Physical memory in bytes: `sysconf`'s physical pages times its page size.
+    pub(crate) fn physical_memory() -> u64 {
+        // SAFETY: sysconf takes any name and returns -1 for one it doesn't know.
+        let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+        u64::try_from(pages).unwrap() * u64::try_from(size).unwrap()
+    }
 
     /// User plus system CPU time of this process, every thread (`getrusage(RUSAGE_SELF)`).
     pub(crate) fn cpu_time() -> Duration {

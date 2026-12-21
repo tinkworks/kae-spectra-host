@@ -1,7 +1,7 @@
-//! The host's CPU load for macOS and Linux: every core's user, nice, system and idle time (and Linux's
-//! iowait, irq, softirq and steal), the busy cores between two readings, the online cores and the
-//! load average. From `host_processor_info` and `getloadavg` on macOS, `/proc/stat` and
-//! `/proc/loadavg` on Linux.
+//! The host's CPU load and memory for macOS and Linux: every core's user, nice, system and idle time
+//! (and Linux's iowait, irq, softirq and steal), the busy cores between two readings, the online
+//! cores, the load average and the memory available. From `host_processor_info`, `getloadavg` and
+//! `host_statistics64` on macOS, `/proc/stat`, `/proc/loadavg` and `/proc/meminfo` on Linux.
 //!
 //! ```
 //! # fn main() -> Result<(), kae_spectra_host::Error> {
@@ -12,6 +12,8 @@
 //! assert!(busy.busy >= 0.0 && busy.busy <= busy.cores as f64);
 //! let cores = kae_spectra_host::cores()?;
 //! let load = kae_spectra_host::load_average()?;
+//! let memory = kae_spectra_host::memory()?;
+//! assert!(memory.available <= memory.total);
 //! # let _ = (cores, load);
 //! # Ok(())
 //! # }
@@ -23,10 +25,14 @@ mod error;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", test))]
+mod meminfo;
+#[cfg(any(target_os = "linux", test))]
 mod procstat;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod sys;
 mod ticks;
+#[cfg(any(target_os = "macos", test))]
+mod vmstat;
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +42,10 @@ pub use error::Error;
 ///
 /// `iowait`, `irq`, `softirq` and `steal` are Linux's (since 2.6.11); macOS keeps only the first four,
 /// and they are `None` there. Linux's `guest` and `guest_nice` are already in `user` and `nice`.
+///
+/// macOS counts each state of each core in 32 bits, which wrap at 2^32 ticks: 497 days of one state at
+/// 100 Hz. A core's `Times` then starts again from zero, and the host's total, their sum, drops.
+/// [`CpuTimes::busy_since`] reads a counter that went back as one that wrapped once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Times {
     /// Running user code at normal priority.
@@ -111,15 +121,19 @@ impl CpuTimes {
     ///
     /// Each core's share is its busy ticks ([`Times::busy`]) over all its ticks, so the sum is in
     /// `[0, cores]` whatever the tick rate. The cores compared are those in both readings whose
-    /// counters moved forward (across a wrap of macOS's 32-bit counters too) by no more than the
-    /// interval allows and by at least one tick; the others are counted in
-    /// [`BusyCores::left_out`]. Readings closer than a tick (10 ms at 100 Hz) compare no core.
+    /// counters moved forward by no more than the interval allows and by at least one tick; the others
+    /// are counted in [`BusyCores::left_out`]. Readings closer than a tick (10 ms at 100 Hz) compare no
+    /// core. On macOS a counter is 32 bits ([`Times`]) and is compared modulo 2^32: one that went back
+    /// wrapped once, which the interval bound tells from a reset.
     pub fn busy_since(&self, earlier: &CpuTimes) -> BusyCores {
         ticks::busy(&earlier.counters, &self.counters, self.taken.saturating_duration_since(earlier.taken))
     }
 }
 
 /// How many cores were busy between two readings, from [`CpuTimes::busy_since`].
+///
+/// With cores left out, `busy` counts only the cores compared, an undercount of the host's; with
+/// none compared (`cores == 0`) it is 0. Treat `cores == 0` as no sample, not as an idle host.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BusyCores {
     /// Busy core-seconds per wall second, in `[0, cores]`.
@@ -156,6 +170,31 @@ pub struct LoadAverage {
     pub fifteen: f64,
 }
 
+/// The host's memory, in bytes, from [`memory`].
+///
+/// `available` is what can be handed out without swapping or compressing anything: on Linux the
+/// kernel's `MemAvailable`; on macOS free pages plus the file cache plus purgeable memory, which is
+/// the physical memory less Activity Monitor's "Memory Used" (app memory, wired and compressed) less
+/// the few pages the VM doesn't manage (README). The parts a platform lacks are `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    /// Physical memory: `hw.memsize` on macOS, `MemTotal` on Linux (less what the kernel reserved).
+    pub total: u64,
+    /// What can be handed out without swapping or compressing, in `[0, total]`.
+    pub available: u64,
+    /// Pages nothing uses: `free_count` less `speculative_count` on macOS, `MemFree` on Linux.
+    pub free: u64,
+    /// Pages not used lately, the first to reclaim: `inactive_count`, `Inactive`.
+    pub inactive: Option<u64>,
+    /// Pages that can't be paged out (macOS's `wire_count`; `None` on Linux).
+    pub wired: Option<u64>,
+    /// Memory the compressed pages occupy: macOS's `compressor_page_count`, Linux's `Zswap` (5.19 and
+    /// later, with zswap built in).
+    pub compressed: Option<u64>,
+    /// Swap in use: `vm.swapusage`'s used on macOS, `SwapTotal - SwapFree` on Linux.
+    pub swap_used: Option<u64>,
+}
+
 /// Every online core's times now.
 pub fn cpu_times() -> Result<CpuTimes, Error> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -174,8 +213,10 @@ pub fn cpu_times() -> Result<CpuTimes, Error> {
     Err(Error::Unsupported)
 }
 
-/// Logical cores online now (`sysconf(_SC_NPROCESSORS_ONLN)`). Unlike
-/// [`std::thread::available_parallelism`], not narrowed by this process's affinity or cgroup.
+/// Logical cores online now (`sysconf(_SC_NPROCESSORS_ONLN)`). On macOS and glibc, unlike
+/// [`std::thread::available_parallelism`], not narrowed by this process's affinity or cgroup. musl's
+/// `sysconf` counts the affinity mask (`sched_getaffinity`), so there it is narrowed by affinity,
+/// though still not by a cgroup's quota.
 pub fn cores() -> Result<usize, Error> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return sys::online_cores().and_then(|n| usize::try_from(n).ok()).ok_or(Error::System("sysconf(_SC_NPROCESSORS_ONLN)"));
@@ -189,6 +230,16 @@ pub fn load_average() -> Result<LoadAverage, Error> {
     return darwin::load_average();
     #[cfg(target_os = "linux")]
     return linux::load_average();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(Error::Unsupported)
+}
+
+/// The host's memory now.
+pub fn memory() -> Result<Memory, Error> {
+    #[cfg(target_os = "macos")]
+    return darwin::memory();
+    #[cfg(target_os = "linux")]
+    return linux::memory();
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     Err(Error::Unsupported)
 }
