@@ -70,7 +70,7 @@ pub(crate) fn parse(raw: &[u8]) -> Result<Memory, &'static str> {
         (Some(t), Some(f)) => Some(t.checked_sub(f).ok_or("more SwapFree than SwapTotal")?),
         _ => None,
     };
-    Ok(Memory { total, available, free, inactive: l.inactive, wired: None, compressed: l.zswap, swap_used })
+    Ok(Memory { total, available: Some(available), free: Some(free), inactive: l.inactive, wired: None, compressed: l.zswap, swap_used })
 }
 
 /// `   <n> kB` as bytes.
@@ -168,8 +168,8 @@ SUnreclaim:        20000 kB
     fn reads_every_part() {
         let m = parse(MEMINFO).unwrap();
         assert_eq!(m.total, 16_303_100 * 1024);
-        assert_eq!(m.available, 11_286_344 * 1024);
-        assert_eq!(m.free, 1_137_228 * 1024);
+        assert_eq!(m.available, Some(11_286_344 * 1024));
+        assert_eq!(m.free, Some(1_137_228 * 1024));
         assert_eq!(m.inactive, Some(7_427_680 * 1024));
         assert_eq!(m.wired, None);
         assert_eq!(m.compressed, Some(0));
@@ -180,18 +180,18 @@ SUnreclaim:        20000 kB
     #[test]
     fn without_mem_available_it_is_estimated() {
         let m = parse(OLD).unwrap();
-        assert_eq!(m.available, (101_136 + 52_748 + 600_200 + 60_000 - 12_000) * 1024);
+        assert_eq!(m.available, Some((101_136 + 52_748 + 600_200 + 60_000 - 12_000) * 1024));
         assert_eq!((m.compressed, m.swap_used), (None, Some(0)));
         // Without SReclaimable (Linux before 2.6.19) the slab is not counted.
         let no_slab: Vec<u8> =
             OLD.split(|&b| b == b'\n').filter(|l| !l.starts_with(b"SReclaimable")).flat_map(|l| [l, b"\n"].concat()).collect();
-        assert_eq!(parse(&no_slab).unwrap().available, (101_136 + 52_748 + 600_200 - 12_000) * 1024);
+        assert_eq!(parse(&no_slab).unwrap().available, Some((101_136 + 52_748 + 600_200 - 12_000) * 1024));
     }
 
     #[test]
     fn a_part_a_kernel_lacks_is_none() {
         let m = parse(b"MemTotal: 2048 kB\nMemFree: 1024 kB\nMemAvailable: 1536 kB\n").unwrap();
-        assert_eq!((m.total, m.available, m.free), (2048 * 1024, 1536 * 1024, 1024 * 1024));
+        assert_eq!((m.total, m.available, m.free), (2048 * 1024, Some(1536 * 1024), Some(1024 * 1024)));
         assert_eq!((m.inactive, m.wired, m.compressed, m.swap_used), (None, None, None, None));
     }
 
@@ -225,7 +225,7 @@ SUnreclaim:        20000 kB
     fn every_truncation_of_a_real_meminfo_is_read_without_a_panic() {
         for at in 0..=MEMINFO.len() {
             if let Ok(m) = parse(&MEMINFO[..at]) {
-                assert!(m.available <= m.total && m.free <= m.total);
+                assert!(m.available.is_some_and(|a| a <= m.total) && m.free.is_some_and(|f| f <= m.total));
             }
         }
     }

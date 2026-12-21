@@ -1,7 +1,7 @@
 # kae-spectra-host
 
 The host's CPU load and memory for macOS and Linux: busy and idle time per core, from `host_processor_info` and
-`/proc/stat`, and the memory available, from `host_statistics64` and `/proc/meminfo`.
+`/proc/stat`, and the memory available, from the `vm.page_*` sysctls and `/proc/meminfo`.
 
 A library, `kae_spectra_host`, with one dependency (`libc`). It is not on crates.io: depend on a git revision.
 
@@ -16,7 +16,7 @@ let after = kae_spectra_host::cpu_times()?;
 let busy = after.busy_since(&before);            // busy.busy: busy cores, in [0, busy.cores]
 let cores = kae_spectra_host::cores()?;          // logical cores online
 let load = kae_spectra_host::load_average()?;    // load.one, load.five, load.fifteen
-let memory = kae_spectra_host::memory()?;        // memory.total, memory.available, in bytes
+let memory = kae_spectra_host::memory()?;        // memory.total, memory.available (an Option), in bytes
 ```
 
 `Times` has `user`, `nice`, `system` and `idle` as `Duration`s, and on Linux `iowait`, `irq`, `softirq`
@@ -41,36 +41,52 @@ readings closer than a tick.
 
 `memory()` gives `total` and `available` in bytes, and the parts: `free`, `inactive`, `wired`,
 `compressed` and `swap_used`, `None` where a platform has no such count. `available` is what can be
-handed out without swapping or compressing anything, the number to admit work on.
+handed out without swapping or compressing anything, the number to admit work on. It is `None` when
+a count it is made of could not be read: unknown, not zero, and a caller that admits work on it then
+admits on CPU alone.
 
 | | macOS | Linux |
 |---|---|---|
 | `total` | `hw.memsize` | `MemTotal` |
-| `available` | `free - speculative + external + purgeable`, in pages | `MemAvailable` (before 3.14: `MemFree + Buffers + Cached + SReclaimable - Shmem`) |
-| `free` | `free_count - speculative_count` | `MemFree` |
-| `inactive` | `inactive_count` | `Inactive` |
-| `wired` | `wire_count` | `None` |
-| `compressed` | `compressor_page_count` | `Zswap` (5.19 and later, with zswap) |
+| `available` | `vm.page_free_count + vm.page_pageable_external_count + vm.page_purgeable_count`, in pages | `MemAvailable` (before 3.14: `MemFree + Buffers + Cached + SReclaimable - Shmem`) |
+| `free` | `vm.page_free_count` | `MemFree` |
+| `inactive` | `None` | `Inactive` |
+| `wired` | `None` | `None` |
+| `compressed` | `None` | `Zswap` (5.19 and later, with zswap) |
 | `swap_used` | `vm.swapusage`'s used | `SwapTotal - SwapFree` |
 
-macOS's counts are pages of `host_page_size` (16 KiB on Apple Silicon) from
-`host_statistics64(HOST_VM_INFO64)`. Its `free_count` includes the speculative pages (file pages read
-ahead), which are also file-backed (`external`); `vm_stat` prints "Pages free" without them, and so
-does `free` here. Activity Monitor's "Memory Used" is app memory (`internal - purgeable`) plus wired
-plus compressed; what it leaves is its "Cached Files" (`external + purgeable`), the free pages and a
-few pages the VM doesn't manage. `available` is the first two: pages the kernel hands out by taking
-a free one, dropping a clean file page or dropping a purgeable one, with no write. Inactive anonymous
-pages are left out: to reclaim one the kernel compresses or swaps it. `memory_pressure`'s "free
-percentage" (`kern.memorystatus_level`) counts all anonymous pages in, as compressible, and is higher.
+macOS's counts are pages of `host_page_size` (16 KiB on Apple Silicon), read with `sysctlbyname` on
+every call. They are live. `host_statistics64(HOST_VM_INFO64)`, which `vm_stat` uses, is
+rate-limited for an unentitled process: after a few rapid calls it returns the counts it gave
+before, for about a second, and a process started meanwhile gets them too. That is why `memory()`
+doesn't use it, and why `inactive`, `wired` and `compressed`, which only it gives, are `None` on
+macOS. The three counts are read one after another, not as one snapshot, so a page that moved
+between two reads can be counted twice or not at all: a few pages against millions, accepted.
 
-On 2026-12-21 at 05:05 UTC, on the machine below, `memory()` and `vm_stat` read a second apart agreed
-to the MiB on every part: available 108,200 MiB of 131,072 (82.6%), free 86,651, inactive 9,416,
-wired 7,208, compressed 657, swap used 190 (`vm.swapusage`). Activity Monitor's formula left
-109,128 MiB, 928 (0.7%) more than `available`: the pages no queue holds. `memory_pressure` said 93%.
+`vm.page_free_count` is the free pages without the speculative ones (file pages read ahead), the
+same as `vm_stat`'s "Pages free"; the speculative pages are file-backed and in
+`vm.page_pageable_external_count`, so they count once. `available` is pages the kernel hands out by
+taking a free one, dropping a file page or dropping a purgeable one. Activity Monitor's "Memory Used"
+is app memory (`internal - purgeable`) plus wired plus compressed; what it leaves is its "Cached
+Files" (`external + purgeable`), the free pages and a few pages the VM doesn't manage, so
+`available` is the first two. Inactive anonymous pages are left out: to reclaim one the kernel
+compresses or swaps it. `memory_pressure`'s "free percentage" (`kern.memorystatus_level`) counts all
+anonymous pages in, as compressible, and is higher.
+
+On 2026-12-21 at 05:20 UTC, on the machine below, the sysctls and then `vm_stat` read the same file
+cache and purgeable pages to the page (1,225,419 and 1,225,420; 56,498) and free pages 145 apart
+(5,567,563 and 5,567,418, 2.3 MiB), what moved between the two commands.
 
 ```bash
-cargo build --release --example memory_cost && target/release/examples/memory_cost 1 && vm_stat && memory_pressure
+sysctl vm.page_free_count vm.page_pageable_external_count vm.page_purgeable_count && vm_stat
 ```
+
+On Linux, `MemFree` and `MemAvailable` count the buddy allocator's free pages, not the ones on the
+per-CPU free lists. Since Linux 6.7 the kernel lets a CPU's list grow while it frees many pages, so
+right after a process frees memory (a build that exits), `available` can stay lower than what was
+freed for a few seconds, until the lists drain. `/proc/zoneinfo` shows each list's `count`. This was
+reasoned from the kernel and a CI log (the live test's numbers on ubuntu-26.04), not reproduced on a
+Linux machine.
 
 ## Cost
 
@@ -84,12 +100,23 @@ cargo build --release --example sample_cost && /usr/bin/time -p target/release/e
 
 At 1 Hz that is about 4 ppm of one core.
 
-One `memory()` on macOS costs **0.95 µs of CPU**, 84% of it in the kernel (`host_statistics64` and
-two sysctls). Measured on 2026-12-21 at 05:03 UTC on the same M3 Max, macOS 26.6.2, 1-minute load
-about 5, three runs of 200,000 readings (0.19 s user plus system each, 1.0 µs of wall time a reading):
+One `memory()` on macOS takes **about 15 µs** when read once a second, as a daemon does, and 7.6 µs
+as the one call of a fresh process. Measured on 2026-12-21 between 05:18 and 05:20 UTC on the same
+M3 Max, macOS 26.6.2, 1-minute load about 6, wall time around each call:
+
+- One process, 30 readings 1 s apart: the first 6.9 µs, the other 29 a median of 15.0 µs and at
+  most 62.3 µs. A reading after a second asleep finds the caches cold.
+- 30 fresh processes 1.1 s apart, one reading each: a median of 7.6 µs, 6.1 to 20.4 µs.
+- Back to back, 200,000 readings, three runs: 2.6 µs of wall time and 0.51 to 0.52 s of user plus
+  system time (2.6 µs of CPU a reading, 84% in the kernel). That is the warm floor.
 
 ```bash
-cargo build --release --example memory_cost && /usr/bin/time -p target/release/examples/memory_cost 200000
+cargo build --release --example memory_cost
+target/release/examples/memory_cost 30 1000
+for i in $(seq 30); do target/release/examples/memory_cost 1 0; sleep 1.1; done
+/usr/bin/time -p target/release/examples/memory_cost 200000
 ```
+
+At 1 Hz that is about 15 ppm of one core.
 
 Linux has not been measured yet.

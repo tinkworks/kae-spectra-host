@@ -1,7 +1,7 @@
 //! The host's CPU load and memory for macOS and Linux: every core's user, nice, system and idle time
 //! (and Linux's iowait, irq, softirq and steal), the busy cores between two readings, the online
 //! cores, the load average and the memory available. From `host_processor_info`, `getloadavg` and
-//! `host_statistics64` on macOS, `/proc/stat`, `/proc/loadavg` and `/proc/meminfo` on Linux.
+//! the `vm.page_*` sysctls on macOS, `/proc/stat`, `/proc/loadavg` and `/proc/meminfo` on Linux.
 //!
 //! ```
 //! # fn main() -> Result<(), kae_spectra_host::Error> {
@@ -13,7 +13,7 @@
 //! let cores = kae_spectra_host::cores()?;
 //! let load = kae_spectra_host::load_average()?;
 //! let memory = kae_spectra_host::memory()?;
-//! assert!(memory.available <= memory.total);
+//! assert!(memory.available.is_none_or(|a| a <= memory.total));
 //! # let _ = (cores, load);
 //! # Ok(())
 //! # }
@@ -180,16 +180,21 @@ pub struct LoadAverage {
 pub struct Memory {
     /// Physical memory: `hw.memsize` on macOS, `MemTotal` on Linux (less what the kernel reserved).
     pub total: u64,
-    /// What can be handed out without swapping or compressing, in `[0, total]`.
-    pub available: u64,
-    /// Pages nothing uses: `free_count` less `speculative_count` on macOS, `MemFree` on Linux.
-    pub free: u64,
-    /// Pages not used lately, the first to reclaim: `inactive_count`, `Inactive`.
+    /// What can be handed out without swapping or compressing, in `[0, total]`. `None` when a count
+    /// it is made of could not be read (on macOS one of `vm.page_free_count`,
+    /// `vm.page_pageable_external_count` and `vm.page_purgeable_count`): unknown, not zero. A caller
+    /// that admits work on it then admits on CPU alone.
+    pub available: Option<u64>,
+    /// Pages nothing uses: `vm.page_free_count` on macOS (speculative pages left out), `MemFree` on
+    /// Linux.
+    pub free: Option<u64>,
+    /// Pages not used lately, the first to reclaim: Linux's `Inactive` (`None` on macOS).
     pub inactive: Option<u64>,
-    /// Pages that can't be paged out (macOS's `wire_count`; `None` on Linux).
+    /// Pages that can't be paged out (`None` on both: Linux has no such count, and macOS's
+    /// `wire_count` comes only from the rate-limited `host_statistics64`).
     pub wired: Option<u64>,
-    /// Memory the compressed pages occupy: macOS's `compressor_page_count`, Linux's `Zswap` (5.19 and
-    /// later, with zswap built in).
+    /// Memory the compressed pages occupy: Linux's `Zswap` (5.19 and later, with zswap built in;
+    /// `None` on macOS, whose `compressor_page_count` comes only from `host_statistics64`).
     pub compressed: Option<u64>,
     /// Swap in use: `vm.swapusage`'s used on macOS, `SwapTotal - SwapFree` on Linux.
     pub swap_used: Option<u64>,

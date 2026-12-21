@@ -19,12 +19,11 @@ pub(crate) fn online_cores() -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 mod darwin {
-    use std::ffi::{c_int, c_void};
-    use std::mem::{MaybeUninit, offset_of, size_of};
+    use std::ffi::{CStr, c_int, c_void};
+    use std::mem::size_of;
     use std::sync::OnceLock;
 
     use super::{AtomicU64, cached};
-    use crate::vmstat::Pages;
 
     unsafe extern "C" {
         /// libc deprecates its own copies of these for the `mach2` crate.
@@ -130,7 +129,8 @@ mod darwin {
         sysctl(&mut [libc::CTL_VM, libc::VM_SWAPUSAGE], &mut v).then_some(v.xsu_used)
     }
 
-    /// The size of the pages `host_statistics64` counts (`host_page_size`, 16 KiB on Apple Silicon).
+    /// The size of the pages the `vm.page_*` sysctls count (`host_page_size`, the kernel's: 16 KiB on
+    /// Apple Silicon, under Rosetta too, where `vm_page_size` says 4 KiB).
     /// Read once it succeeds; `Err` holds the `kern_return_t`, or -1 for a size of 0.
     pub(crate) fn page_size() -> Result<u64, c_int> {
         static PAGE: AtomicU64 = AtomicU64::new(0);
@@ -144,37 +144,21 @@ mod darwin {
         .ok_or(if code == libc::KERN_SUCCESS { -1 } else { code })
     }
 
-    /// The page counts of `host_statistics64(HOST_VM_INFO64)`. `Err` holds the failed call's
-    /// `kern_return_t`, or -1 for an answer too short to hold them (a kernel before macOS 10.9).
-    pub(crate) fn vm_pages() -> Result<Pages, c_int> {
-        let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
-        let mut count = libc::HOST_VM_INFO64_COUNT;
-        // SAFETY: `stats` is a zeroed, writable vm_statistics64 of `count` integer_t, the size the kernel
-        // is told; it writes at most that many and sets `count` to how many it wrote.
-        let kr = unsafe { libc::host_statistics64(host(), libc::HOST_VM_INFO64, stats.as_mut_ptr().cast(), &raw mut count) };
-        if kr != libc::KERN_SUCCESS {
-            return Err(kr);
+    /// A page count the kernel keeps live, read by name (`sysctlbyname`, e.g. `vm.page_free_count`):
+    /// fresh on every call, unlike `host_statistics64`, which answers an unentitled process's rapid
+    /// calls with counts it gave before. `None` if the name is missing or the answer is not a 4 or
+    /// 8-byte unsigned integer.
+    pub(crate) fn page_count(name: &CStr) -> Option<u64> {
+        let mut buf = [0_u8; 8];
+        let mut len: libc::size_t = buf.len();
+        // SAFETY: `name` is NUL-terminated; `buf` is writable for `len` bytes and the kernel writes at
+        // most that; nothing is set (null new value, size 0).
+        let rc = unsafe { libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast::<c_void>(), &raw mut len, std::ptr::null_mut(), 0) };
+        match (rc, len) {
+            (0, 4) => Some(u64::from(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]))),
+            (0, 8) => Some(u64::from_ne_bytes(buf)),
+            _ => None,
         }
-        // The fields read end with internal_page_count, in the struct since macOS 10.9 (revision 1).
-        let needed = offset_of!(libc::vm_statistics64, total_uncompressed_pages_in_compressor) / size_of::<libc::integer_t>();
-        if usize::try_from(count).map_or(true, |c| c < needed) {
-            return Err(-1);
-        }
-        // SAFETY: the struct was zeroed, so every field is initialized whatever the kernel wrote; it
-        // holds only integers.
-        let s = unsafe { stats.assume_init() };
-        Ok(Pages {
-            free: u64::from(s.free_count),
-            active: u64::from(s.active_count),
-            inactive: u64::from(s.inactive_count),
-            speculative: u64::from(s.speculative_count),
-            throttled: u64::from(s.throttled_count),
-            wired: u64::from(s.wire_count),
-            purgeable: u64::from(s.purgeable_count),
-            external: u64::from(s.external_page_count),
-            internal: u64::from(s.internal_page_count),
-            compressor: u64::from(s.compressor_page_count),
-        })
     }
 
     /// The 1, 5 and 15-minute load averages (`getloadavg`), or `None` if it gives fewer than three.
@@ -259,8 +243,15 @@ pub(crate) mod own {
     /// Physical memory in bytes: `sysconf`'s physical pages times its page size.
     pub(crate) fn physical_memory() -> u64 {
         // SAFETY: sysconf takes any name and returns -1 for one it doesn't know.
-        let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
-        u64::try_from(pages).unwrap() * u64::try_from(size).unwrap()
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        u64::try_from(pages).unwrap() * page_size()
+    }
+
+    /// The page size in bytes (`sysconf(_SC_PAGESIZE)`), the unit of `/proc/zoneinfo`'s counts.
+    pub(crate) fn page_size() -> u64 {
+        // SAFETY: sysconf takes any name and returns -1 for one it doesn't know.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        u64::try_from(size).unwrap()
     }
 
     /// User plus system CPU time of this process, every thread (`getrusage(RUSAGE_SELF)`).

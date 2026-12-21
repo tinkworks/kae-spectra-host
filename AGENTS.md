@@ -1,7 +1,7 @@
 # kae-spectra-host
 
 The host's CPU load and memory for macOS and Linux: busy and idle time per core, from `host_processor_info` and
-`/proc/stat`; the memory available, from `host_statistics64` and `/proc/meminfo`.
+`/proc/stat`; the memory available, from the `vm.page_*` sysctls and `/proc/meminfo`.
 
 ## Rules
 

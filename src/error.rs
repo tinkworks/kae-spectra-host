@@ -13,12 +13,12 @@ pub enum Error {
     },
     /// A file under `/proc`, or the counts of a Mach call, did not have the expected shape.
     Parse {
-        /// `/proc/stat`, `/proc/loadavg`, `/proc/meminfo`, or the call (`host_statistics64`).
+        /// `/proc/stat`, `/proc/loadavg`, `/proc/meminfo`, or the macOS source (the `vm.page_*` sysctls).
         file: &'static str,
         /// What was wrong.
         reason: &'static str,
     },
-    /// A Mach call returned an error (`host_processor_info`, `host_statistics64`, `host_page_size`), or
+    /// A Mach call returned an error (`host_processor_info`, `host_page_size`), or
     /// a shape this crate doesn't read.
     Mach {
         /// The call.
