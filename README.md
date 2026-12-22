@@ -2,7 +2,8 @@
 
 The host's CPU load and memory for macOS and Linux: busy and idle time per core, from `host_processor_info` and
 `/proc/stat`, and the memory available, from live sysctls and `/proc/meminfo`; on macOS also the
-compressed memory and the kernel's pressure level.
+compressed memory and the kernel's pressure level. On Linux, also the cgroup v2 limits on this process
+(`cpu.max`, `memory.max`) and the pressure stall information (PSI).
 
 A library, `kae_spectra_host`, with one dependency (`libc`). It is not on crates.io: depend on a git revision.
 
@@ -18,6 +19,9 @@ let busy = after.busy_since(&before);            // busy.busy: busy cores, in [0
 let cores = kae_spectra_host::cores()?;          // logical cores online
 let load = kae_spectra_host::load_average()?;    // load.one, load.five, load.fifteen
 let memory = kae_spectra_host::memory()?;        // memory.total, memory.available (an Option), in bytes
+let cpu = kae_spectra_host::cpu_limit()?;        // cpu.limit: the smallest cpu.max quota, None for none
+let mem = kae_spectra_host::memory_limit()?;     // mem.limit: the smallest memory.max and what is left
+let psi = kae_spectra_host::pressure()?;         // psi.cpu.some.avg10, ...: /proc/pressure; cgroup_pressure(): the cgroup's
 ```
 
 `Times` has `user`, `nice`, `system` and `idle` as `Duration`s, and on Linux `iowait`, `irq`, `softirq`
@@ -148,6 +152,66 @@ freed for a few seconds, until the lists drain. `/proc/zoneinfo` shows each list
 reasoned from the kernel and a CI log (the live test's numbers on ubuntu-26.04), not reproduced on a
 Linux machine.
 
+## Cgroup limits and pressure
+
+`cores()` and `memory()` give the host, in a container too. A cgroup's limits are separate calls, so
+callers see both:
+
+- `cpu_limit()`: the smallest `cpu.max` quota, as `cores` (quota over period, `1.5` or `0.5`: time, not
+  whole cores), `quota`, `period` and the cgroup that sets it.
+- `memory_limit()`: the smallest `memory.max` (`max`), the `memory.current` of the cgroup that sets it,
+  its page cache (`file`, tmpfs and shared memory included, and `inactive_file`), and `available`: the least any `memory.max` on the way up
+  leaves, counting `inactive_file` as free, the kernel's first to reclaim.
+- `pressure()`: `/proc/pressure/cpu`, `memory` and `io`; `cgroup_pressure()`: the cgroup's
+  `cpu.pressure`, `memory.pressure` and `io.pressure`. Each has `some` and `full` (`None` for the CPU
+  before 5.13) with `avg10`, `avg60`, `avg300` in percent and `total`.
+
+To admit work, take the smaller of `cores()` and `cpu_limit`'s cores, and of `memory().available` and
+`memory_limit`'s `available`. None of these sees a CPU affinity or a cpuset (`docker run --cpuset-cpus`):
+take `std::thread::available_parallelism` into account too.
+
+A limit holds for its cgroup and every cgroup below it, so every cgroup from this process's up to the
+highest one visible is read and the smallest limit wins. `available` is the least any of them leaves:
+a larger limit above can leave less when other cgroups under it use it.
+
+| Case | Answer |
+|---|---|
+| `max` in `cpu.max` or `memory.max` | No limit there |
+| A cgroup without the file (its parent doesn't enable the controller) | No limit there |
+| The process in the root cgroup (the root has no limit files) | `limit: None`, `whole_path: true` |
+| A cgroup namespace with its own cgroup2 mount (the path shows as `/`) | The limits from `/` down, `whole_path: false` |
+| A cgroup namespace on the host's mount (mountinfo's root is `/../..`) | An error: the cgroup can't be found |
+| The `cpu` or `memory` controller on cgroup v1 (a v1 or hybrid host) | An error: v1 is not read |
+| A file that is there but can't be read or parsed | An error |
+| PSI off (`psi=0`, or `0` written to the cgroup's `cgroup.pressure`) | An error from the pressure call |
+| `memory.current` above `memory.max` (a limit just lowered) | `available: 0` |
+| `memory.high`, `cpuset.cpus` | Not read: a cgroup with only a `memory.high` has `limit: None`, though the kernel throttles it above that |
+| Swap | Not in `available`. Past `memory.max` the kernel reclaims, swaps anonymous memory out as far as `memory.swap.max` allows, then kills |
+| macOS | `cpu_limit` and `memory_limit`: `limit: None`, `whole_path: true` (no cgroups); the pressure calls: `Error::Unsupported` |
+
+`limit: None` means no limit on the cgroups visible; with `whole_path: false` there may be one above
+them. What can't be read is an `Error`, never `None` and never zero. The cgroup and the mount come from
+`/proc/self/cgroup` and `/proc/self/mountinfo`, not from a fixed `/sys/fs/cgroup`; of several mounts that
+hold the cgroup, the one that shows the most cgroups above it. `whole_path` is `false` when the highest cgroup visible has a `cgroup.events` file,
+which only the root lacks: a limit set above it is not seen. That is a container in its own cgroup
+namespace, whose limit is usually set on its root.
+
+On 2026-12-22 between 19:00 and 19:40 UTC, on the machine of the Linux costs below, in a scope made
+with the command below, `limits` printed `2 cores (200ms of 100ms)` and `max=1024` MiB, each set by
+the scope, with `whole_path=true`; with `CPUQuota=50%`, `0.5 cores`. Outside a scope it found the
+3,555 MiB `memory.max` of the slice above this process's cgroup. Moved into the root cgroup (`echo $$
+> /sys/fs/cgroup/cgroup.procs`), it printed no limit, `whole_path=true`, and the same pressure for the
+cgroup as for the host. Run with `unshare --cgroup --mount` in the scope, with cgroup2 mounted again
+inside, it printed the scope's limits as set by `/`, with `whole_path=false`; without the new mount,
+an error. With `0` written to the scope's `cgroup.pressure`, `cgroup_pressure` was an error (its
+`cpu.pressure` gone) and `pressure` read. The tests pass in the scope too.
+
+```bash
+cargo build --release --example limits
+systemd-run --scope -p CPUQuota=200% -p MemoryMax=1G target/release/examples/limits
+systemd-run --scope -p CPUQuota=150% -p MemoryMax=1G cargo nextest run
+```
+
 ## Cost
 
 One sample (`cpu_times` and `busy_since`) on macOS costs **4.1 µs of CPU** on 16 cores, 85% of it in
@@ -187,4 +251,25 @@ for i in $(seq 30); do target/release/examples/memory_cost 1 0; sleep 1.1; done
 
 At 1 Hz that is under 20 ppm of one core.
 
-Linux has not been measured yet.
+On Linux, each call reads files. One sample costs **46 to 51 µs of CPU**, one `memory()` **42 to 57
+µs**, 70 to 75% of it in the kernel. Measured on 2026-12-22 between 19:31 and 19:34 UTC on a KVM
+virtual machine with 4 vCPUs of an Intel Xeon at 2.40 GHz, Linux 6.1, Ubuntu 22.04, 1-minute load
+1 to 1.5, three runs of 200,000 back to back (bash's `time -p`, user plus system: 9.19 to 10.27 s and
+8.34 to 11.39 s).
+
+The new calls, in a scope three cgroups deep (`systemd-run`, below), three runs of 20,000 back to back,
+wall time a call: `cpu_limit` **259 to 416 µs**, `memory_limit` **378 to 388 µs**, `pressure` **73 to
+86 µs**, `cgroup_pressure` **288 to 353 µs**. CPU time was the wall time (23.1 to 25.1 s of user plus
+system over 23.5 to 25.4 s), about 80% in the kernel. `cgroup_pressure` reads the files `pressure`
+reads, and also `/proc/self/cgroup` and `/proc/self/mountinfo` to find the cgroup, as every cgroup
+call does on every call. Those two are the 200 to 280 µs between them. `memory_limit` reads `memory.max` at each level, and
+`memory.current` and `memory.stat` where one is set.
+
+```bash
+cargo build --release --example sample_cost --example memory_cost --example limits
+time -p target/release/examples/sample_cost 200000
+time -p target/release/examples/memory_cost 200000
+time -p systemd-run --scope -q -p CPUQuota=200% -p MemoryMax=1G target/release/examples/limits 20000
+```
+
+At 1 Hz the four new calls take about 1 ms, 0.1% of one core, on that machine.
