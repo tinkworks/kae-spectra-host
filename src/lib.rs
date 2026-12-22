@@ -1,7 +1,8 @@
 //! The host's CPU load and memory for macOS and Linux: every core's user, nice, system and idle time
 //! (and Linux's iowait, irq, softirq and steal), the busy cores between two readings, the online
-//! cores, the load average and the memory available. From `host_processor_info`, `getloadavg` and
-//! the `vm.page_*` sysctls on macOS, `/proc/stat`, `/proc/loadavg` and `/proc/meminfo` on Linux.
+//! cores, the load average, the memory available and, on macOS, how much is compressed and the
+//! kernel's pressure level. From `host_processor_info`, `getloadavg` and live sysctls on macOS,
+//! `/proc/stat`, `/proc/loadavg` and `/proc/meminfo` on Linux.
 //!
 //! ```
 //! # fn main() -> Result<(), kae_spectra_host::Error> {
@@ -175,8 +176,16 @@ pub struct LoadAverage {
 /// `available` is what can be handed out without swapping or compressing anything: on Linux the
 /// kernel's `MemAvailable`; on macOS free pages plus the file cache plus purgeable memory, which is
 /// the physical memory less Activity Monitor's "Memory Used" (app memory, wired and compressed) less
-/// the few pages the VM doesn't manage (README). The parts a platform lacks are `None`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// the few pages the VM doesn't manage (README).
+///
+/// A part is `None` when the platform has no such count or it could not be read, never 0 for unknown.
+/// On macOS a part that reads as more than `total` is `None` too, but `free` or `available` above
+/// `total` fails the reading.
+///
+/// More fields may come, so outside this crate a `Memory` can't be built with a struct literal:
+/// for a test's fixture, change a `Memory::default()` (total 0, everything else unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Memory {
     /// Physical memory: `hw.memsize` on macOS, `MemTotal` on Linux (less what the kernel reserved).
     pub total: u64,
@@ -188,16 +197,56 @@ pub struct Memory {
     /// Pages nothing uses: `vm.page_free_count` on macOS (speculative pages left out), `MemFree` on
     /// Linux.
     pub free: Option<u64>,
-    /// Pages not used lately, the first to reclaim: Linux's `Inactive` (`None` on macOS).
+    /// Pages not used lately, the first to reclaim: Linux's `Inactive` (`None` on macOS, whose
+    /// `inactive_count` no sysctl gives, only the rate-limited `host_statistics64`).
     pub inactive: Option<u64>,
     /// Pages that can't be paged out (`None` on both: Linux has no such count, and macOS's
     /// `wire_count` comes only from the rate-limited `host_statistics64`).
     pub wired: Option<u64>,
-    /// Memory the compressed pages occupy: Linux's `Zswap` (5.19 and later, with zswap built in;
-    /// `None` on macOS, whose `compressor_page_count` comes only from `host_statistics64`).
+    /// RAM the compressed data takes: `vm.compressor_bytes_used` on macOS, Linux's `Zswap` (5.19 and
+    /// later, with zswap built in). macOS's leaves out the gaps in the compressor's own pages, so it
+    /// is lower than `vm_stat`'s "Pages occupied by compressor" (README).
     pub compressed: Option<u64>,
     /// Swap in use: `vm.swapusage`'s used on macOS, `SwapTotal - SwapFree` on Linux.
     pub swap_used: Option<u64>,
+    /// What the compressed data was before compression, in RAM or swapped out, so it can be more than
+    /// `total`: `vm.compressor_segment_pages_compressed` (macOS 15 and later; `None` on Linux).
+    pub compressed_stored: Option<u64>,
+    /// Anonymous pages that can be compressed or swapped, `purgeable` ones included:
+    /// `vm.page_pageable_internal_count` (`None` on Linux).
+    pub anonymous: Option<u64>,
+    /// File-backed pages, the file cache, `speculative` ones included:
+    /// `vm.page_pageable_external_count` (`None` on Linux).
+    pub file_backed: Option<u64>,
+    /// File pages read ahead and not used yet: `vm.page_speculative_count` (`None` on Linux).
+    pub speculative: Option<u64>,
+    /// Anonymous pages their owner lets the kernel drop: `vm.page_purgeable_count` (`None` on Linux).
+    pub purgeable: Option<u64>,
+    /// The size of the swap files, which macOS grows as it needs them: `vm.swapusage`'s total
+    /// (`None` on Linux).
+    pub swap_total: Option<u64>,
+    /// Whether the swap files are encrypted: `vm.swapusage` (`None` on Linux).
+    pub swap_encrypted: Option<bool>,
+    /// The kernel's own view of memory pressure: `kern.memorystatus_vm_pressure_level` (`None` on
+    /// Linux, which has no such level).
+    pub pressure_level: Option<PressureLevel>,
+    /// The kernel's percentage of memory still free or reclaimable, compressible memory included, 0 to
+    /// 100: `kern.memorystatus_level`, `memory_pressure`'s "free percentage" (`None` on Linux).
+    pub free_percent: Option<u8>,
+}
+
+/// macOS's memory pressure level (`kern.memorystatus_vm_pressure_level`), the one apps are told of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PressureLevel {
+    /// 1: no pressure.
+    Normal,
+    /// 2: the kernel asks processes to give memory back.
+    Warning,
+    /// 4: the kernel is short of memory.
+    Critical,
+    /// A number this crate doesn't know, as the kernel gave it. Neither normal nor critical: unknown.
+    Other(u32),
 }
 
 /// Every online core's times now.

@@ -70,7 +70,15 @@ pub(crate) fn parse(raw: &[u8]) -> Result<Memory, &'static str> {
         (Some(t), Some(f)) => Some(t.checked_sub(f).ok_or("more SwapFree than SwapTotal")?),
         _ => None,
     };
-    Ok(Memory { total, available: Some(available), free: Some(free), inactive: l.inactive, wired: None, compressed: l.zswap, swap_used })
+    Ok(Memory {
+        total,
+        available: Some(available),
+        free: Some(free),
+        inactive: l.inactive,
+        compressed: l.zswap,
+        swap_used,
+        ..Memory::default()
+    })
 }
 
 /// `   <n> kB` as bytes.
