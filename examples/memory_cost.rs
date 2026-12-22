@@ -26,7 +26,9 @@ fn main() {
     let mib = |b: u64| b >> 20;
     let part = |p: Option<u64>| p.map_or_else(|| "none".to_owned(), |b| mib(b).to_string());
     println!(
-        "rounds={rounds} {timing} total={} available={} free={} inactive={} wired={} compressed={} swap_used={} (MiB)",
+        "rounds={rounds} {timing} total={} available={} free={} inactive={} wired={} compressed={} swap_used={} \
+         compressed_stored={} anonymous={} file_backed={} speculative={} purgeable={} swap_total={} (MiB) \
+         swap_encrypted={:?} pressure_level={:?} free_percent={:?}",
         mib(last.total),
         part(last.available),
         part(last.free),
@@ -34,6 +36,15 @@ fn main() {
         part(last.wired),
         part(last.compressed),
         part(last.swap_used),
+        part(last.compressed_stored),
+        part(last.anonymous),
+        part(last.file_backed),
+        part(last.speculative),
+        part(last.purgeable),
+        part(last.swap_total),
+        last.swap_encrypted,
+        last.pressure_level,
+        last.free_percent,
     );
 }
 

@@ -24,6 +24,7 @@ mod darwin {
     use std::sync::OnceLock;
 
     use super::{AtomicU64, cached};
+    use crate::vmstat::Swap;
 
     unsafe extern "C" {
         /// libc deprecates its own copies of these for the `mach2` crate.
@@ -105,16 +106,22 @@ mod darwin {
     }
 
     /// Reads the sysctl `mib` into `out`; `true` if it succeeded and wrote exactly `size_of::<T>()`
-    /// bytes. `T` is a plain struct of integers (or one integer), the type the kernel writes there.
+    /// bytes.
     fn sysctl<T>(mib: &mut [c_int], out: &mut T) -> bool {
-        let Ok(depth) = libc::c_uint::try_from(mib.len()) else { return false };
+        sysctl_into(mib, out) == Some(size_of::<T>())
+    }
+
+    /// Reads the sysctl `mib` into `out` and gives the number of bytes written, `None` if it failed (an
+    /// answer longer than `T` fails). `T` is made only of integers, so any bytes are a value of it.
+    fn sysctl_into<T>(mib: &mut [c_int], out: &mut T) -> Option<usize> {
+        let depth = libc::c_uint::try_from(mib.len()).ok()?;
         let mut len: libc::size_t = size_of::<T>();
         // SAFETY: `mib` holds `depth` valid ints; `out` is a writable `T` of `len` bytes and the kernel
         // writes at most that, of a type made only of integers; nothing is set (null new value, size 0).
         let rc = unsafe {
             libc::sysctl(mib.as_mut_ptr(), depth, std::ptr::from_mut(out).cast::<c_void>(), &raw mut len, std::ptr::null_mut(), 0)
         };
-        rc == 0 && len == size_of::<T>()
+        (rc == 0).then_some(len)
     }
 
     /// Physical memory in bytes (`hw.memsize`).
@@ -123,10 +130,14 @@ mod darwin {
         sysctl(&mut [libc::CTL_HW, libc::HW_MEMSIZE], &mut v).then_some(v).filter(|&v| v > 0)
     }
 
-    /// Swap in use in bytes (`vm.swapusage`'s `xsu_used`): 0 when nothing is swapped out.
-    pub(crate) fn swap_used() -> Option<u64> {
+    /// The swap files (`vm.swapusage`): total and used bytes, 0 when nothing is swapped out.
+    pub(crate) fn swap() -> Option<Swap> {
         let mut v = libc::xsw_usage { xsu_total: 0, xsu_avail: 0, xsu_used: 0, xsu_pagesize: 0, xsu_encrypted: 0 };
-        sysctl(&mut [libc::CTL_VM, libc::VM_SWAPUSAGE], &mut v).then_some(v.xsu_used)
+        sysctl(&mut [libc::CTL_VM, libc::VM_SWAPUSAGE], &mut v).then_some(Swap {
+            total: v.xsu_total,
+            used: v.xsu_used,
+            encrypted: v.xsu_encrypted != 0,
+        })
     }
 
     /// The size of the pages the `vm.page_*` sysctls count (`host_page_size`, the kernel's: 16 KiB on
@@ -144,19 +155,49 @@ mod darwin {
         .ok_or(if code == libc::KERN_SUCCESS { -1 } else { code })
     }
 
-    /// A page count the kernel keeps live, read by name (`sysctlbyname`, e.g. `vm.page_free_count`):
-    /// fresh on every call, unlike `host_statistics64`, which answers an unentitled process's rapid
-    /// calls with counts it gave before. `None` if the name is missing or the answer is not a 4 or
-    /// 8-byte unsigned integer.
-    pub(crate) fn page_count(name: &CStr) -> Option<u64> {
+    /// A count or level the kernel keeps live, by its sysctl name: fresh on every [`Named::read`],
+    /// unlike `host_statistics64`, which answers a third-party process's rapid calls with counts it
+    /// gave before. The name is resolved to its number once, as a read by number costs less than half
+    /// of one by name; the kernel's own sysctls keep their number until it restarts.
+    pub(crate) struct Named {
+        name: &'static CStr,
+        /// The number's ints and how many there are, once resolved.
+        mib: OnceLock<([c_int; 4], usize)>,
+    }
+
+    impl Named {
+        pub(crate) const fn new(name: &'static CStr) -> Self {
+            Self { name, mib: OnceLock::new() }
+        }
+
+        /// `None` if the name is missing (asked again on the next call) or the number has more than 4
+        /// ints.
+        fn mib(&self) -> Option<([c_int; 4], usize)> {
+            if let Some(&mib) = self.mib.get() {
+                return Some(mib);
+            }
+            let mut mib = [0; 4];
+            let mut depth: libc::size_t = mib.len();
+            // SAFETY: `name` is NUL-terminated; `mib` is writable for `depth` ints and at most that many
+            // are written.
+            let rc = unsafe { libc::sysctlnametomib(self.name.as_ptr(), mib.as_mut_ptr(), &raw mut depth) };
+            (rc == 0 && (1..=mib.len()).contains(&depth)).then(|| *self.mib.get_or_init(|| (mib, depth)))
+        }
+
+        /// The value now; `None` if the name is missing, the call fails, or the answer is not 4 or 8
+        /// bytes long.
+        pub(crate) fn read(&self) -> Option<u64> {
+            let (mut mib, depth) = self.mib()?;
+            number(mib.get_mut(..depth)?)
+        }
+    }
+
+    /// The sysctl `mib` as a number of 4 or 8 bytes; `None` if it fails or has another length.
+    pub(crate) fn number(mib: &mut [c_int]) -> Option<u64> {
         let mut buf = [0_u8; 8];
-        let mut len: libc::size_t = buf.len();
-        // SAFETY: `name` is NUL-terminated; `buf` is writable for `len` bytes and the kernel writes at
-        // most that; nothing is set (null new value, size 0).
-        let rc = unsafe { libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast::<c_void>(), &raw mut len, std::ptr::null_mut(), 0) };
-        match (rc, len) {
-            (0, 4) => Some(u64::from(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]))),
-            (0, 8) => Some(u64::from_ne_bytes(buf)),
+        match sysctl_into(mib, &mut buf)? {
+            4 => Some(u64::from(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]))),
+            8 => Some(u64::from_ne_bytes(buf)),
             _ => None,
         }
     }

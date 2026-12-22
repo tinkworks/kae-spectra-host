@@ -7,8 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use crate::sys;
 use crate::sys::own;
-use crate::{CgroupLimit, CpuTimes, Error, cgroup_pressure, cores, cpu_limit, cpu_times, load_average, memory, memory_limit, pressure};
+use crate::{CpuTimes, cores, cpu_times, load_average, memory};
+#[cfg(target_os = "macos")]
+use crate::{Memory, PressureLevel};
+#[cfg(target_os = "macos")]
+use crate::{Memory, PressureLevel};
 
 /// Waits until `wall` has passed: the time is what these tests measure.
 fn wait(wall: Duration) {
@@ -144,12 +150,20 @@ fn the_memory_parts_fit_in_the_total() {
     }
     assert_eq!(m.wired, None);
     assert!(m.swap_used.is_some(), "{m:?}");
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         // Only the live sysctls are read: host_statistics64's parts are left out.
-        assert_eq!((m.inactive, m.compressed), (None, None), "{m:?}");
-    } else {
-        assert!(m.inactive.is_some(), "{m:?}");
+        assert_eq!(m.inactive, None, "{m:?}");
+        for part in [m.compressed, m.anonymous, m.file_backed, m.speculative, m.purgeable] {
+            assert!(part.is_some_and(|p| p <= m.total), "{m:?}");
+        }
+        assert!(m.compressed_stored.is_some(), "macOS 15 and later have it: {m:?}");
+        assert!(m.swap_total >= m.swap_used && m.swap_encrypted.is_some(), "{m:?}");
+        assert!(matches!(m.pressure_level, Some(PressureLevel::Normal | PressureLevel::Warning | PressureLevel::Critical)), "{m:?}");
+        assert!(m.free_percent.is_some(), "{m:?}");
     }
+    #[cfg(target_os = "linux")]
+    assert!(m.inactive.is_some(), "{m:?}");
 }
 
 /// One reading for the test below: `available`, and on Linux the free pages on the per-CPU lists.
@@ -308,5 +322,107 @@ fn more_threads_spinning_than_cores_show_as_cpu_pressure() {
     assert!(cgroup_after.cpu.some.total > cgroup.cpu.some.total, "{cgroup:?} then {cgroup_after:?}");
     for p in [host_after, cgroup_after] {
         assert!(p.memory.full.is_some() && p.io.full.is_some(), "{p:?}");
+    }
+}
+
+/// `vm_stat`'s counts in pages, by line name. It is the system's own reader of `host_statistics64`, and as a
+/// platform binary not rate-limited. It prints once and exits; nextest's time limit stops it otherwise.
+#[cfg(target_os = "macos")]
+fn vm_stat() -> impl Fn(&str) -> u64 {
+    let out = std::process::Command::new("/usr/bin/vm_stat").output().expect("vm_stat runs");
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).expect("vm_stat prints text");
+    move |name| {
+        let line = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':'));
+        let n = line.unwrap_or_else(|| panic!("no {name:?} in {text}")).trim().trim_end_matches('.');
+        n.parse().unwrap_or_else(|_| panic!("{name:?} is {n:?}"))
+    }
+}
+
+/// A test can't have its own memory compressed on a release kernel (README), so what the compressor
+/// holds is checked against the system's own reader instead of being moved.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_parts_agree_with_vm_stat_run_between_two_readings() {
+    // Other processes move pages meanwhile: a value may lie this far outside the two readings.
+    const SLACK: u64 = 128 << 20;
+    let page = sys::page_size().unwrap();
+    let mut tries = Vec::new();
+    for _ in 0..3 {
+        let before = memory().unwrap();
+        let vm_stat = vm_stat();
+        let after = memory().unwrap();
+        let near = |slack: u64, part: fn(&Memory) -> Option<u64>, name: &str| {
+            let (a, b, theirs) = (part(&before).unwrap(), part(&after).unwrap(), vm_stat(name) * page);
+            (a.min(b).saturating_sub(slack)..=a.max(b) + slack).contains(&theirs)
+        };
+        let occupied = vm_stat("Pages occupied by compressor") * page;
+        let agree = [
+            // The compressor is quiet without memory pressure, so its count is the same to the page.
+            near(0, |m| m.compressed_stored, "Pages stored in compressor"),
+            // The compressed bytes are in the compressor's pages, and fill a good part of them.
+            (occupied / 8..=occupied).contains(&before.compressed.unwrap().min(after.compressed.unwrap())),
+            near(SLACK, |m| m.anonymous, "Anonymous pages"),
+            near(SLACK, |m| m.file_backed, "File-backed pages"),
+            near(SLACK, |m| m.speculative, "Pages speculative"),
+            near(SLACK, |m| m.purgeable, "Pages purgeable"),
+        ];
+        if agree == [true; 6] {
+            return;
+        }
+        tries.push((agree, before, after));
+    }
+    panic!("stored, compressed, anonymous, file-backed, speculative, purgeable: {tries:#?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_free_percentage_agrees_with_memory_pressure() {
+    let out = std::process::Command::new("/usr/bin/memory_pressure").arg("-Q").output().expect("memory_pressure runs");
+    let text = String::from_utf8(out.stdout).expect("memory_pressure prints text");
+    let theirs = text.lines().find_map(|l| l.strip_prefix("System-wide memory free percentage: ")?.strip_suffix('%'));
+    let theirs: u8 = theirs.unwrap_or_else(|| panic!("no percentage in {text}")).parse().unwrap();
+    let ours = memory().unwrap().free_percent.unwrap();
+    // It moves by a point or two while other processes run.
+    assert!(ours.abs_diff(theirs) <= 10, "{ours}, memory_pressure says {theirs}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn touching_512_mib_raises_anonymous_by_about_that_and_freeing_it_lowers_it() {
+    const SIZE: usize = 512 << 20;
+    let anonymous = || i128::from(memory().unwrap().anonymous.unwrap());
+    // As for `available` above: a few tries, for what other processes do meanwhile.
+    let mut tries = Vec::new();
+    for _ in 0..3 {
+        let before = anonymous();
+        let block = own::Touched::new(SIZE);
+        let during = anonymous();
+        drop(block);
+        let after = anonymous();
+        let moved = ((during - before) >> 20, (during - after) >> 20);
+        if (256..=768).contains(&moved.0) && (256..=768).contains(&moved.1) {
+            return;
+        }
+        tries.push(moved);
+    }
+    panic!("anonymous rose and fell by (MiB) {tries:?}, not about 512");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_sysctl_that_is_missing_or_of_another_size_is_none() {
+    let read = |name| sys::Named::new(name).read();
+    assert_eq!(read(c"vm.no_such_count"), None, "no such name");
+    assert_eq!(read(c"kern.ostype"), None, "\"Darwin\", 7 bytes");
+    assert_eq!(read(c"kern.version"), None, "longer than 8 bytes");
+    // A failed call leaves the length it was given: that isn't an answer of 8 zero bytes.
+    assert_eq!(sys::number(&mut [libc::CTL_VM, i32::MAX]), None, "no such number");
+    // The second read goes by the number the first one resolved.
+    let memsize = sys::Named::new(c"hw.memsize");
+    let page = sys::Named::new(c"vm.pagesize");
+    for _ in 0..2 {
+        assert_eq!(memsize.read(), Some(own::physical_memory()), "8 bytes");
+        assert_eq!(page.read(), sys::page_size().ok(), "4 bytes; the kernel's size, under Rosetta too");
     }
 }

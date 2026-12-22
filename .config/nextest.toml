@@ -9,16 +9,10 @@ retries = 0
 failure-output = "immediate-final"
 
 # The tests that touch a block of memory and watch what is left: one at a time, or each sees the
-# other's block (they share the host and the cgroup). Likewise the tests that spin threads and watch
-# the host's busy cores or its CPU pressure: one's spinners are the other's load.
+# other's block.
 [test-groups]
 touch-memory = { max-threads = 1 }
-spin-cpu = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "test(/^live::touching_/)"
 test-group = "touch-memory"
-
-[[profile.default.overrides]]
-filter = "test(=live::busy_counts_at_least_what_this_process_spins) | test(=live::more_threads_spinning_than_cores_show_as_cpu_pressure)"
-test-group = "spin-cpu"
