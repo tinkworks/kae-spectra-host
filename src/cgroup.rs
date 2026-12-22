@@ -76,11 +76,12 @@ pub(crate) fn place(proc_cgroup: &[u8], mountinfo: &[u8], controller: Option<Con
     let path = v2_path(proc_cgroup, controller)?;
     let parts = components(&path)?;
     let mounts = cgroup2_mounts(mountinfo).map_err(|reason| Error::Parse { file: "/proc/self/mountinfo", reason })?;
-    // The mount whose root holds this cgroup; of several (bind mounts), the deepest.
+    // The mount whose root holds this cgroup; of several (bind mounts), the one that shows the most
+    // cgroups above it, so that no limit visible in one of them is missed.
     let mut found: Option<(Vec<String>, PathBuf, String)> = None;
     for (root, mount) in mounts {
         let Ok(root_parts) = components(&root) else { continue };
-        if parts.starts_with(&root_parts) && found.as_ref().is_none_or(|(r, _, _)| root_parts.len() > r.len()) {
+        if parts.starts_with(&root_parts) && found.as_ref().is_none_or(|(r, _, _)| root_parts.len() < r.len()) {
             found = Some((root_parts, mount, root));
         }
     }
@@ -141,6 +142,7 @@ fn components(path: &str) -> Result<Vec<String>, Error> {
 
 /// Each cgroup2 mount's root (field 4) and mount point (field 5), in the order of mountinfo
 /// (proc(5)): `<id> <parent> <major:minor> <root> <mount point> <options> [<optional>...] - <type> ...`.
+/// Of several mounts on one mount point only the last is visible, so only that one is given.
 fn cgroup2_mounts(raw: &[u8]) -> Result<Vec<(String, PathBuf)>, &'static str> {
     let text = std::str::from_utf8(raw).map_err(|_| "not UTF-8")?;
     let mut mounts = Vec::new();
@@ -150,7 +152,9 @@ fn cgroup2_mounts(raw: &[u8]) -> Result<Vec<(String, PathBuf)>, &'static str> {
         let mut after_options = fields.iter().skip(6).skip_while(|f| **f != "-");
         after_options.next().ok_or("a line has no ` - `")?;
         if *after_options.next().ok_or("a line has no filesystem type")? == "cgroup2" {
-            mounts.push((unescape(root)?, PathBuf::from(unescape(mount)?)));
+            let mount = PathBuf::from(unescape(mount)?);
+            mounts.retain(|(_, earlier)| *earlier != mount);
+            mounts.push((unescape(root)?, mount));
         }
     }
     Ok(mounts)
@@ -186,7 +190,9 @@ fn required(read: Reader<'_>, file: &Path) -> Result<Vec<u8>, Error> {
     read(file).map_err(|source| Error::CgroupRead { file: file.to_owned(), source })
 }
 
-/// This process's cgroup must be there: a path the mount doesn't show is not read as "no limit".
+/// This process's cgroup must be there: a path the mount doesn't show is not read as "no limit". Asked
+/// after the limits, so a cgroup removed while they were read (this process was moved out of it) is an
+/// error too, not a cgroup without limit files.
 fn check_leaf(place: &Place, read: Reader<'_>) -> Result<(), Error> {
     required(read, &place.leaf().join("cgroup.controllers")).map(drop)
 }
@@ -199,7 +205,6 @@ fn whole_path(place: &Place, read: Reader<'_>) -> Result<bool, Error> {
 
 /// The smallest `cpu.max` quota from this process's cgroup up; of two the same, the one nearer it.
 pub(crate) fn cpu_limit(place: &Place, read: Reader<'_>) -> Result<CgroupLimit<CpuQuota>, Error> {
-    check_leaf(place, read)?;
     let mut tightest: Option<(u64, u64, usize)> = None;
     for depth in place.upward() {
         let file = place.dir(depth).join("cpu.max");
@@ -214,12 +219,12 @@ pub(crate) fn cpu_limit(place: &Place, read: Reader<'_>) -> Result<CgroupLimit<C
         let cores = quota as f64 / period as f64;
         CpuQuota { cores, quota: Duration::from_micros(quota), period: Duration::from_micros(period), cgroup: place.name(depth) }
     });
+    check_leaf(place, read)?;
     Ok(CgroupLimit { limit, whole_path: whole_path(place, read)? })
 }
 
 /// The smallest `memory.max` from this process's cgroup up, and the least any limit on the way leaves.
 pub(crate) fn memory_limit(place: &Place, read: Reader<'_>) -> Result<CgroupLimit<MemoryLimit>, Error> {
-    check_leaf(place, read)?;
     let mut tightest: Option<MemoryLimit> = None;
     let mut available = u64::MAX;
     for depth in place.upward() {
@@ -242,6 +247,7 @@ pub(crate) fn memory_limit(place: &Place, read: Reader<'_>) -> Result<CgroupLimi
         }
     }
     let limit = tightest.map(|t| MemoryLimit { available: available.min(t.max), ..t });
+    check_leaf(place, read)?;
     Ok(CgroupLimit { limit, whole_path: whole_path(place, read)? })
 }
 
@@ -519,12 +525,19 @@ slab 122768
     }
 
     #[test]
-    fn the_deepest_mount_holding_the_cgroup_is_used() {
+    fn the_mount_showing_the_most_cgroups_above_is_used() {
         let mountinfo = b"31 24 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw
 40 31 0:26 /system.slice /mnt/slice rw - cgroup2 cgroup2 rw
 41 31 0:26 /user.slice /mnt/user rw - cgroup2 cgroup2 rw
 ";
         let at = place(PROC_CGROUP, mountinfo, None).unwrap();
+        assert_eq!((at.leaf(), at.name(0).as_str()), (PathBuf::from(SCOPE), "/"));
+        // Whatever their order; and a mount hidden by a later one on the same mount point doesn't count.
+        let hidden = b"40 31 0:26 /system.slice /mnt/slice rw - cgroup2 cgroup2 rw
+31 24 0:26 / /mnt/slice rw - cgroup2 cgroup2 rw
+42 31 0:26 /system.slice /mnt/slice rw - cgroup2 cgroup2 rw
+";
+        let at = place(PROC_CGROUP, hidden, None).unwrap();
         assert_eq!(at.leaf(), Path::new("/mnt/slice/run-rcc3a4a1d98cc4e4cafbf990afc5d1918.scope"));
         assert_eq!(
             (at.name(0).as_str(), at.name(1).as_str()),
@@ -532,6 +545,41 @@ slab 122768
         );
         let spaced = b"31 24 0:26 / /sys/fs/my\\040cgroup rw shared:9 master:2 - cgroup2 cgroup2 rw\n";
         assert_eq!(place(b"0::/a\n", spaced, None).unwrap().leaf(), Path::new("/sys/fs/my cgroup/a"));
+    }
+
+    #[test]
+    fn a_host_mount_beside_the_containers_own_shows_the_limits_above() {
+        // A container with its own cgroup at /sys/fs/cgroup and the host's hierarchy at /host/cgroup, as
+        // monitoring agents have it; the limit is on the pod above.
+        let mountinfo = b"40 31 0:26 /pod/ctr /sys/fs/cgroup ro - cgroup2 cgroup2 rw
+41 31 0:26 / /host/cgroup ro - cgroup2 cgroup2 rw
+";
+        let files = Files::default()
+            .with("/sys/fs/cgroup/cgroup.controllers", b"cpu memory\n")
+            .with("/sys/fs/cgroup/cgroup.events", b"populated 1\n")
+            .with("/sys/fs/cgroup/cpu.max", b"max 100000\n")
+            .with("/host/cgroup/pod/cpu.max", b"200000 100000\n")
+            .with("/host/cgroup/pod/ctr/cgroup.controllers", b"cpu memory\n")
+            .with("/host/cgroup/pod/ctr/cpu.max", b"max 100000\n");
+        let cpu = limits(&files, b"0::/pod/ctr\n", mountinfo).0;
+        assert_eq!((cpu.limit.unwrap().cgroup.as_str(), cpu.whole_path), ("/pod", true));
+    }
+
+    #[test]
+    fn a_cgroup_removed_while_its_limits_are_read_is_an_error() {
+        let files = scope();
+        let reads = std::cell::Cell::new(0);
+        let read = |p: &Path| {
+            reads.set(reads.get() + 1);
+            if reads.get() > 1 && p.starts_with(SCOPE) { Err(io::ErrorKind::NotFound.into()) } else { files.read(p) }
+        };
+        let at = |c| place(PROC_CGROUP, MOUNTINFO, Some(c)).unwrap();
+        // The first file read is there, the ones after it are gone.
+        let cpu = cpu_limit(&at(Controller::Cpu), &read);
+        assert!(matches!(&cpu, Err(Error::CgroupRead { .. })), "{cpu:?}");
+        reads.set(0);
+        let memory = memory_limit(&at(Controller::Memory), &read);
+        assert!(matches!(&memory, Err(Error::CgroupRead { .. })), "{memory:?}");
     }
 
     #[test]
@@ -585,6 +633,8 @@ slab 122768
         assert!(
             matches!(place(&hybrid, MOUNTINFO, Some(Controller::Memory)), Err(Error::NoCgroupV2(r)) if r.contains("memory controller"))
         );
+        // Only `cpuset` on v1, which is not `cpu`.
+        assert!(place(b"5:cpuset:/\n0::/init.scope\n", MOUNTINFO, Some(Controller::Cpu)).is_ok());
         // Only the systemd hierarchy on v1: the controllers are on v2.
         let systemd_v1 = b"1:name=systemd:/init.scope\n0::/init.scope\n";
         assert_eq!(place(systemd_v1, MOUNTINFO, Some(Controller::Cpu)).unwrap().leaf(), Path::new("/sys/fs/cgroup/init.scope"));

@@ -211,11 +211,12 @@ pub struct Memory {
 /// A limit set on a cgroup holds for every cgroup below it, so the cgroups from this process's up to
 /// the highest one visible are read, and `limit` is the smallest. A cgroup whose controller is not
 /// enabled (no `cpu.max` or `memory.max` file) sets none. A file that can't be read is an
-/// [`Error`], never `None`: `None` is "no limit", never "unknown".
+/// [`Error`], never `None`. `None` is "no limit on the cgroups visible": only with `whole_path` is it
+/// "no limit". `memory.high`, which throttles, and `cpuset.cpus` are not read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CgroupLimit<T> {
-    /// The smallest limit on this process's cgroup or one above it; `None` when none of them sets
-    /// one. Always `None` on macOS, which has no cgroups.
+    /// The smallest limit on this process's cgroup or a visible one above it; `None` when none of them
+    /// sets one. Always `None` on macOS, which has no cgroups.
     pub limit: Option<T>,
     /// Whether the cgroups read go up to the root. `false` when the highest cgroup visible is not the
     /// root: in a cgroup namespace (a container's `/sys/fs/cgroup`, where this process's cgroup shows
@@ -252,16 +253,16 @@ pub struct MemoryLimit {
     /// `memory.current` of the cgroup that sets `max`: what it and every cgroup below it use, page
     /// cache included.
     pub current: u64,
-    /// The page cache in `current`: `memory.stat`'s `file`.
+    /// The page cache in `current`, tmpfs and shared memory included: `memory.stat`'s `file`.
     pub file: u64,
-    /// The part of `file` not used lately, `memory.stat`'s `inactive_file`: the kernel reclaims it
-    /// first when the cgroup reaches its limit.
+    /// The file pages not used lately, `memory.stat`'s `inactive_file`: the kernel reclaims them first
+    /// when the cgroup reaches its limit. Pages given back with `MADV_FREE` count here and not in `file`.
     pub inactive_file: u64,
     /// What can still be charged before a limit is reached, in `[0, max]`: the least, over every
     /// cgroup from this process's up that sets a `memory.max`, of `memory.max - (memory.current -
     /// inactive_file)`. A larger limit above can leave less than `max`, when other cgroups under it use
-    /// it. The active page cache counts as used: for the page cache counted as free as `MemAvailable`
-    /// counts most of it, a caller can add `file - inactive_file`.
+    /// it. The active page cache counts as used, unlike in `MemAvailable`. Don't add `file -
+    /// inactive_file` for it: that has tmpfs and shared memory in it, which can't be dropped.
     pub available: u64,
     /// The cgroup that sets `max`, as `/proc/self/cgroup` names cgroups.
     pub cgroup: String,

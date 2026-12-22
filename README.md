@@ -100,14 +100,15 @@ callers see both:
 - `cpu_limit()`: the smallest `cpu.max` quota, as `cores` (quota over period, `1.5` or `0.5`: time, not
   whole cores), `quota`, `period` and the cgroup that sets it.
 - `memory_limit()`: the smallest `memory.max` (`max`), the `memory.current` of the cgroup that sets it,
-  its page cache (`file`, `inactive_file`), and `available`: the least any `memory.max` on the way up
+  its page cache (`file`, tmpfs and shared memory included, and `inactive_file`), and `available`: the least any `memory.max` on the way up
   leaves, counting `inactive_file` as free, the kernel's first to reclaim.
 - `pressure()`: `/proc/pressure/cpu`, `memory` and `io`; `cgroup_pressure()`: the cgroup's
   `cpu.pressure`, `memory.pressure` and `io.pressure`. Each has `some` and `full` (`None` for the CPU
   before 5.13) with `avg10`, `avg60`, `avg300` in percent and `total`.
 
 To admit work, take the smaller of `cores()` and `cpu_limit`'s cores, and of `memory().available` and
-`memory_limit`'s `available`.
+`memory_limit`'s `available`. None of these sees a CPU affinity or a cpuset (`docker run --cpuset-cpus`):
+take `std::thread::available_parallelism` into account too.
 
 A limit holds for its cgroup and every cgroup below it, so every cgroup from this process's up to the
 highest one visible is read and the smallest limit wins. `available` is the least any of them leaves:
@@ -124,12 +125,14 @@ a larger limit above can leave less when other cgroups under it use it.
 | A file that is there but can't be read or parsed | An error |
 | PSI off (`psi=0`, or `0` written to the cgroup's `cgroup.pressure`) | An error from the pressure call |
 | `memory.current` above `memory.max` (a limit just lowered) | `available: 0` |
+| `memory.high`, `cpuset.cpus` | Not read: a cgroup with only a `memory.high` has `limit: None`, though the kernel throttles it above that |
 | Swap | Not in `available`. Past `memory.max` the kernel reclaims, swaps anonymous memory out as far as `memory.swap.max` allows, then kills |
 | macOS | `cpu_limit` and `memory_limit`: `limit: None`, `whole_path: true` (no cgroups); the pressure calls: `Error::Unsupported` |
 
-`None` always means no limit. What can't be read is an `Error`, never `None` and never zero. The
-cgroup and the mount come from `/proc/self/cgroup` and `/proc/self/mountinfo`, not from a fixed
-`/sys/fs/cgroup`. `whole_path` is `false` when the highest cgroup visible has a `cgroup.events` file,
+`limit: None` means no limit on the cgroups visible; with `whole_path: false` there may be one above
+them. What can't be read is an `Error`, never `None` and never zero. The cgroup and the mount come from
+`/proc/self/cgroup` and `/proc/self/mountinfo`, not from a fixed `/sys/fs/cgroup`; of several mounts that
+hold the cgroup, the one that shows the most cgroups above it. `whole_path` is `false` when the highest cgroup visible has a `cgroup.events` file,
 which only the root lacks: a limit set above it is not seen. That is a container in its own cgroup
 namespace, whose limit is usually set on its root.
 

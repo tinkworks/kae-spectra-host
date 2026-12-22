@@ -258,7 +258,7 @@ fn touching_memory_lowers_what_the_memory_limit_leaves() {
     }
     // Without a limit there is nothing to lower; with too little room the block can't be touched.
     let Some(m) = l.limit else { return };
-    assert!(m.available <= m.max && m.inactive_file <= m.file, "{m:?}");
+    assert!(m.available <= m.max, "{m:?}");
     if m.available < 4 * SIZE as u64 {
         return;
     }
