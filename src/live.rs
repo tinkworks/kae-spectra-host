@@ -1,12 +1,14 @@
 //! Live tests: this host's counters, checked against wall time, the core count std gives and the CPU
-//! this process spends; its memory, checked against `sysconf` and the memory this process touches.
+//! this process spends; its memory, checked against `sysconf` and the memory this process touches;
+//! the cgroup limits, checked against std's and the memory this process touches; the pressure,
+//! checked against more threads spinning than there are cores.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::sys::own;
-use crate::{CpuTimes, cores, cpu_times, load_average, memory};
+use crate::{CgroupLimit, CpuTimes, Error, cgroup_pressure, cores, cpu_limit, cpu_times, load_average, memory, memory_limit, pressure};
 
 /// Waits until `wall` has passed: the time is what these tests measure.
 fn wait(wall: Duration) {
@@ -226,4 +228,85 @@ fn touching_512_mib_lowers_available_by_about_that_and_freeing_it_gives_it_back(
         tries.push(((fell, rose), raw));
     }
     panic!("available plus per-CPU free pages fell and rose by (MiB), available alone beside it: {tries:?}, not about 512");
+}
+
+#[test]
+fn the_cpu_limit_agrees_with_std() {
+    let l = cpu_limit().unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(l, CgroupLimit { limit: None, whole_path: true });
+        return;
+    }
+    let Some(q) = l.limit else { return };
+    assert!(q.cores > 0.0 && (q.cores - q.quota.as_secs_f64() / q.period.as_secs_f64()).abs() < 1e-9, "{q:?}");
+    // std reads the same cpu.max files (under /sys/fs/cgroup) and takes the whole cores of the
+    // smallest, at least one, as a bound.
+    let std = std::thread::available_parallelism().unwrap().get();
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a positive quota of a few cores")]
+    let whole = (q.cores.floor() as usize).max(1);
+    assert!(std <= whole, "std says {std}, the quota is {q:?}");
+}
+
+#[test]
+fn touching_memory_lowers_what_the_memory_limit_leaves() {
+    const MIB: i128 = 1 << 20;
+    const SIZE: usize = 128 << 20;
+    let l = memory_limit().unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(l, CgroupLimit { limit: None, whole_path: true });
+        return;
+    }
+    // Without a limit there is nothing to lower; with too little room the block can't be touched.
+    let Some(m) = l.limit else { return };
+    assert!(m.available <= m.max && m.inactive_file <= m.file, "{m:?}");
+    if m.available < 4 * SIZE as u64 {
+        return;
+    }
+    let available = || i128::from(memory_limit().unwrap().limit.unwrap().available);
+    // Other tests in the cgroup take and give back memory meanwhile: a few tries.
+    let mut tries = Vec::new();
+    for _ in 0..3 {
+        let before = available();
+        let block = own::Touched::new(SIZE);
+        let during = available();
+        drop(block);
+        let after = available();
+        let (fell, rose) = ((before - during) / MIB, (after - during) / MIB);
+        if (64..=192).contains(&fell) && (64..=192).contains(&rose) {
+            return;
+        }
+        tries.push((fell, rose));
+    }
+    panic!("the cgroup's available fell and rose by {tries:?} MiB, not about 128");
+}
+
+#[test]
+fn more_threads_spinning_than_cores_show_as_cpu_pressure() {
+    if cfg!(target_os = "macos") {
+        assert!(matches!(pressure(), Err(Error::Unsupported)) && matches!(cgroup_pressure(), Err(Error::Unsupported)));
+        return;
+    }
+    if !std::path::Path::new("/proc/pressure/cpu").exists() {
+        // PSI is off: unknown, an error, not zero.
+        assert!(pressure().is_err());
+        return;
+    }
+    let (host, cgroup) = (pressure().unwrap(), cgroup_pressure().unwrap());
+    let threads = 2 * cores().unwrap() + 1;
+    let cpu_before = own::cpu_time();
+    let spinners = Spinners::start(threads);
+    let start = Instant::now();
+    // A quarter of a second of CPU per core, or 20 s on a host too busy to give it.
+    while own::cpu_time().saturating_sub(cpu_before) < Duration::from_millis(250) * u32::try_from(cores().unwrap()).unwrap() {
+        assert!(start.elapsed() < Duration::from_secs(20), "the spinners got no CPU");
+        wait(Duration::from_millis(50));
+    }
+    let (host_after, cgroup_after) = (pressure().unwrap(), cgroup_pressure().unwrap());
+    drop(spinners);
+    // More runnable threads than cores: some were always waiting for one.
+    assert!(host_after.cpu.some.total > host.cpu.some.total, "{host:?} then {host_after:?}");
+    assert!(cgroup_after.cpu.some.total > cgroup.cpu.some.total, "{cgroup:?} then {cgroup_after:?}");
+    for p in [host_after, cgroup_after] {
+        assert!(p.memory.full.is_some() && p.io.full.is_some(), "{p:?}");
+    }
 }

@@ -1,7 +1,9 @@
 //! The host's CPU load and memory for macOS and Linux: every core's user, nice, system and idle time
 //! (and Linux's iowait, irq, softirq and steal), the busy cores between two readings, the online
 //! cores, the load average and the memory available. From `host_processor_info`, `getloadavg` and
-//! the `vm.page_*` sysctls on macOS, `/proc/stat`, `/proc/loadavg` and `/proc/meminfo` on Linux.
+//! the `vm.page_*` sysctls on macOS, `/proc/stat`, `/proc/loadavg` and `/proc/meminfo` on Linux. On
+//! Linux also the cgroup v2 limits on this process ([`cpu_limit`], [`memory_limit`]) and the pressure
+//! stall information ([`pressure`], [`cgroup_pressure`]).
 //!
 //! ```
 //! # fn main() -> Result<(), kae_spectra_host::Error> {
@@ -19,6 +21,8 @@
 //! # }
 //! ```
 
+#[cfg(any(target_os = "linux", test))]
+mod cgroup;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod error;
@@ -28,6 +32,8 @@ mod linux;
 mod meminfo;
 #[cfg(any(target_os = "linux", test))]
 mod procstat;
+#[cfg(any(target_os = "linux", test))]
+mod psi;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod sys;
 mod ticks;
@@ -200,6 +206,102 @@ pub struct Memory {
     pub swap_used: Option<u64>,
 }
 
+/// A cgroup limit on this process, from [`cpu_limit`] or [`memory_limit`].
+///
+/// A limit set on a cgroup holds for every cgroup below it, so the cgroups from this process's up to
+/// the highest one visible are read, and `limit` is the smallest. A cgroup whose controller is not
+/// enabled (no `cpu.max` or `memory.max` file) sets none. A file that can't be read is an
+/// [`Error`], never `None`: `None` is "no limit", never "unknown".
+#[derive(Debug, Clone, PartialEq)]
+pub struct CgroupLimit<T> {
+    /// The smallest limit on this process's cgroup or one above it; `None` when none of them sets
+    /// one. Always `None` on macOS, which has no cgroups.
+    pub limit: Option<T>,
+    /// Whether the cgroups read go up to the root. `false` when the highest cgroup visible is not the
+    /// root: in a cgroup namespace (a container's `/sys/fs/cgroup`, where this process's cgroup shows
+    /// as `/`) or when only a subtree of the hierarchy is mounted. A limit set above it is then not
+    /// seen, and `limit` is the smallest of those visible. `true` on macOS.
+    pub whole_path: bool,
+}
+
+/// A CPU bandwidth limit: `cpu.max`, `quota` of CPU time in every `period` of wall time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CpuQuota {
+    /// `quota / period`: the cores' worth of time the cgroup may use, a fraction when the quota is
+    /// less than one period (`0.5`) or not a whole number of them (`1.5`). It is time, not cores:
+    /// 1.5 can run on all the cores at once, a third of the time each.
+    pub cores: f64,
+    /// CPU time the cgroup and those below it may use in a period.
+    pub quota: Duration,
+    /// The period.
+    pub period: Duration,
+    /// The cgroup that sets it, as `/proc/self/cgroup` names cgroups (relative to this process's
+    /// cgroup namespace).
+    pub cgroup: String,
+}
+
+/// A memory limit: `memory.max`, and what the limits from this process's cgroup up leave.
+///
+/// `memory.max` limits memory, not swap: past it the kernel reclaims, then swaps anonymous memory out
+/// if it can (`memory.swap.max` limits that), then kills. `available` is, like [`Memory::available`],
+/// what can be taken without swapping or killing. Take the smaller of the two to admit work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryLimit {
+    /// The smallest `memory.max` from this process's cgroup up, in bytes.
+    pub max: u64,
+    /// `memory.current` of the cgroup that sets `max`: what it and every cgroup below it use, page
+    /// cache included.
+    pub current: u64,
+    /// The page cache in `current`: `memory.stat`'s `file`.
+    pub file: u64,
+    /// The part of `file` not used lately, `memory.stat`'s `inactive_file`: the kernel reclaims it
+    /// first when the cgroup reaches its limit.
+    pub inactive_file: u64,
+    /// What can still be charged before a limit is reached, in `[0, max]`: the least, over every
+    /// cgroup from this process's up that sets a `memory.max`, of `memory.max - (memory.current -
+    /// inactive_file)`. A larger limit above can leave less than `max`, when other cgroups under it use
+    /// it. The active page cache counts as used: for the page cache counted as free as `MemAvailable`
+    /// counts most of it, a caller can add `file - inactive_file`.
+    pub available: u64,
+    /// The cgroup that sets `max`, as `/proc/self/cgroup` names cgroups.
+    pub cgroup: String,
+}
+
+/// Pressure stall information (PSI) for the CPU, memory and I/O, from [`pressure`] or
+/// [`cgroup_pressure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Psi {
+    /// Time runnable tasks waited for a CPU.
+    pub cpu: Pressure,
+    /// Time tasks waited for memory: reclaim, swap-in, refaulting the page cache.
+    pub memory: Pressure,
+    /// Time tasks waited for I/O.
+    pub io: Pressure,
+}
+
+/// The stalls on one resource.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pressure {
+    /// Time at least one task was stalled.
+    pub some: Stalls,
+    /// Time every non-idle task was stalled at once. `None` for the CPU before Linux 5.13; for the
+    /// host's CPU (`/proc/pressure/cpu`) the kernel reports it as zero, being undefined.
+    pub full: Option<Stalls>,
+}
+
+/// A stall line of a pressure file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stalls {
+    /// The share of the last 10 seconds stalled, in percent, `[0, 100]`.
+    pub avg10: f64,
+    /// Over the last 60 seconds.
+    pub avg60: f64,
+    /// Over the last 300 seconds.
+    pub avg300: f64,
+    /// The time stalled since boot (since the cgroup was made, for a cgroup's).
+    pub total: Duration,
+}
+
 /// Every online core's times now.
 pub fn cpu_times() -> Result<CpuTimes, Error> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -221,7 +323,7 @@ pub fn cpu_times() -> Result<CpuTimes, Error> {
 /// Logical cores online now (`sysconf(_SC_NPROCESSORS_ONLN)`). On macOS and glibc, unlike
 /// [`std::thread::available_parallelism`], not narrowed by this process's affinity or cgroup. musl's
 /// `sysconf` counts the affinity mask (`sched_getaffinity`), so there it is narrowed by affinity,
-/// though still not by a cgroup's quota.
+/// though still not by a cgroup's quota: [`cpu_limit`] gives that.
 pub fn cores() -> Result<usize, Error> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return sys::online_cores().and_then(|n| usize::try_from(n).ok()).ok_or(Error::System("sysconf(_SC_NPROCESSORS_ONLN)"));
@@ -239,13 +341,62 @@ pub fn load_average() -> Result<LoadAverage, Error> {
     Err(Error::Unsupported)
 }
 
-/// The host's memory now.
+/// The host's memory now, in a container too: [`memory_limit`] gives a cgroup's limit.
 pub fn memory() -> Result<Memory, Error> {
     #[cfg(target_os = "macos")]
     return darwin::memory();
     #[cfg(target_os = "linux")]
     return linux::memory();
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(Error::Unsupported)
+}
+
+/// The CPU bandwidth limit on this process: the smallest `cpu.max` of its cgroup v2 and those above
+/// it ([`CgroupLimit`]). It doesn't change [`cores`], which stays the cores online. On macOS there are
+/// no cgroups: `limit` is `None` and `whole_path` is `true`.
+///
+/// An error when the limit is unknown: a cgroup v1 or hybrid host whose `cpu` controller is on v1, a
+/// cgroup that can't be found under the cgroup2 mount, or a file that can't be read or parsed.
+pub fn cpu_limit() -> Result<CgroupLimit<CpuQuota>, Error> {
+    #[cfg(target_os = "linux")]
+    return linux::cpu_limit();
+    #[cfg(target_os = "macos")]
+    return Ok(CgroupLimit { limit: None, whole_path: true });
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(Error::Unsupported)
+}
+
+/// The memory limit on this process: the smallest `memory.max` of its cgroup v2 and those above it,
+/// and what they leave ([`MemoryLimit`]). It doesn't change [`memory`], which stays the host's. On
+/// macOS there are no cgroups: `limit` is `None` and `whole_path` is `true`.
+///
+/// An error when the limit is unknown, as for [`cpu_limit`].
+pub fn memory_limit() -> Result<CgroupLimit<MemoryLimit>, Error> {
+    #[cfg(target_os = "linux")]
+    return linux::memory_limit();
+    #[cfg(target_os = "macos")]
+    return Ok(CgroupLimit { limit: None, whole_path: true });
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(Error::Unsupported)
+}
+
+/// The host's pressure: `/proc/pressure/cpu`, `memory` and `io` (Linux 4.20 and later, with PSI on).
+/// An error when PSI is off (`psi=0`, or a kernel built without it) or a file can't be read: unknown,
+/// not zero. [`Error::Unsupported`] on macOS, which has no such measure.
+pub fn pressure() -> Result<Psi, Error> {
+    #[cfg(target_os = "linux")]
+    return linux::pressure();
+    #[cfg(not(target_os = "linux"))]
+    Err(Error::Unsupported)
+}
+
+/// The pressure of this process's cgroup v2 and those below it: its `cpu.pressure`, `memory.pressure`
+/// and `io.pressure`. An error as for [`pressure`], or when the cgroup can't be found, or its
+/// pressure files are off (`cgroup.pressure` set to 0). [`Error::Unsupported`] on macOS.
+pub fn cgroup_pressure() -> Result<Psi, Error> {
+    #[cfg(target_os = "linux")]
+    return linux::cgroup_pressure();
+    #[cfg(not(target_os = "linux"))]
     Err(Error::Unsupported)
 }
 
