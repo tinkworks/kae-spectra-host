@@ -275,8 +275,8 @@ fn the_parts_agree_with_vm_stat_run_between_two_readings() {
         let agree = [
             // The compressor is quiet without memory pressure, so its count is the same to the page.
             near(0, |m| m.compressed_stored, "Pages stored in compressor"),
-            // The compressed bytes are in the compressor's pages.
-            before.compressed.unwrap().min(after.compressed.unwrap()) <= occupied,
+            // The compressed bytes are in the compressor's pages, and fill a good part of them.
+            (occupied / 8..=occupied).contains(&before.compressed.unwrap().min(after.compressed.unwrap())),
             near(SLACK, |m| m.anonymous, "Anonymous pages"),
             near(SLACK, |m| m.file_backed, "File-backed pages"),
             near(SLACK, |m| m.speculative, "Pages speculative"),
@@ -288,6 +288,18 @@ fn the_parts_agree_with_vm_stat_run_between_two_readings() {
         tries.push((agree, before, after));
     }
     panic!("stored, compressed, anonymous, file-backed, speculative, purgeable: {tries:#?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_free_percentage_agrees_with_memory_pressure() {
+    let out = std::process::Command::new("/usr/bin/memory_pressure").arg("-Q").output().expect("memory_pressure runs");
+    let text = String::from_utf8(out.stdout).expect("memory_pressure prints text");
+    let theirs = text.lines().find_map(|l| l.strip_prefix("System-wide memory free percentage: ")?.strip_suffix('%'));
+    let theirs: u8 = theirs.unwrap_or_else(|| panic!("no percentage in {text}")).parse().unwrap();
+    let ours = memory().unwrap().free_percent.unwrap();
+    // It moves by a point or two while other processes run.
+    assert!(ours.abs_diff(theirs) <= 10, "{ours}, memory_pressure says {theirs}");
 }
 
 #[cfg(target_os = "macos")]
