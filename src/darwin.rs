@@ -1,6 +1,7 @@
 //! macOS: each processor's ticks from `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`, the load from
-//! `getloadavg`, the memory from the live `vm.page_*` sysctls (src/vmstat.rs).
+//! `getloadavg`, the memory and its pressure from live sysctls (src/vmstat.rs).
 
+use crate::sys::Named;
 use crate::ticks::{Counters, IDLE, NICE, SYSTEM, Ticks, USER, Width};
 use crate::{Error, LoadAverage, Memory, sys, vmstat};
 
@@ -33,13 +34,30 @@ pub(crate) fn load_average() -> Result<LoadAverage, Error> {
     Ok(LoadAverage { one, five, fifteen })
 }
 
+static FREE: Named = Named::new(c"vm.page_free_count");
+static EXTERNAL: Named = Named::new(c"vm.page_pageable_external_count");
+static PURGEABLE: Named = Named::new(c"vm.page_purgeable_count");
+static INTERNAL: Named = Named::new(c"vm.page_pageable_internal_count");
+static SPECULATIVE: Named = Named::new(c"vm.page_speculative_count");
+static COMPRESSED_BYTES: Named = Named::new(c"vm.compressor_bytes_used");
+static STORED: Named = Named::new(c"vm.compressor_segment_pages_compressed");
+static PRESSURE_LEVEL: Named = Named::new(c"kern.memorystatus_vm_pressure_level");
+static FREE_PERCENT: Named = Named::new(c"kern.memorystatus_level");
+
 pub(crate) fn memory() -> Result<Memory, Error> {
     let page = sys::page_size().map_err(|code| Error::Mach { call: "host_page_size", code })?;
-    let pages = vmstat::Pages {
-        free: sys::page_count(c"vm.page_free_count"),
-        external: sys::page_count(c"vm.page_pageable_external_count"),
-        purgeable: sys::page_count(c"vm.page_purgeable_count"),
+    let counts = vmstat::Counts {
+        free: FREE.read(),
+        external: EXTERNAL.read(),
+        purgeable: PURGEABLE.read(),
+        internal: INTERNAL.read(),
+        speculative: SPECULATIVE.read(),
+        compressed_bytes: COMPRESSED_BYTES.read(),
+        stored: STORED.read(),
+        swap: sys::swap(),
+        pressure_level: PRESSURE_LEVEL.read(),
+        free_percent: FREE_PERCENT.read(),
     };
     let total = sys::memsize().ok_or(Error::System("sysctl hw.memsize"))?;
-    vmstat::memory(&pages, page, total, sys::swap_used()).map_err(|reason| Error::Parse { file: "the vm.page_* sysctls", reason })
+    vmstat::memory(&counts, page, total).map_err(|reason| Error::Parse { file: "the vm.page_* sysctls", reason })
 }

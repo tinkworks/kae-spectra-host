@@ -7,3 +7,12 @@ fail-fast = false
 # No retries: a retry hides a real bug.
 retries = 0
 failure-output = "immediate-final"
+
+# The tests that touch a block of memory and watch what is left: one at a time, or each sees the
+# other's block.
+[test-groups]
+touch-memory = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "test(/^live::touching_/)"
+test-group = "touch-memory"

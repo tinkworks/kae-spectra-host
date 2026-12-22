@@ -1,7 +1,8 @@
 # kae-spectra-host
 
 The host's CPU load and memory for macOS and Linux: busy and idle time per core, from `host_processor_info` and
-`/proc/stat`, and the memory available, from the `vm.page_*` sysctls and `/proc/meminfo`.
+`/proc/stat`, and the memory available, from live sysctls and `/proc/meminfo`; on macOS also the
+compressed memory and the kernel's pressure level.
 
 A library, `kae_spectra_host`, with one dependency (`libc`). It is not on crates.io: depend on a git revision.
 
@@ -39,29 +40,51 @@ readings closer than a tick.
 
 ## Memory
 
-`memory()` gives `total` and `available` in bytes, and the parts: `free`, `inactive`, `wired`,
-`compressed` and `swap_used`, `None` where a platform has no such count. `available` is what can be
-handed out without swapping or compressing anything, the number to admit work on. It is `None` when
-a count it is made of could not be read: unknown, not zero, and a caller that admits work on it then
-admits on CPU alone.
+`memory()` gives `total` and `available` in bytes, and the parts in the table, `None` where a platform
+has no such count or it could not be read, never 0 for unknown. `available` is what can be handed out
+without swapping or compressing anything, the number to admit work on. It is `None` when a count it is
+made of could not be read, and a caller that admits work on it then admits on CPU alone.
 
 | | macOS | Linux |
 |---|---|---|
 | `total` | `hw.memsize` | `MemTotal` |
 | `available` | `vm.page_free_count + vm.page_pageable_external_count + vm.page_purgeable_count`, in pages | `MemAvailable` (before 3.14: `MemFree + Buffers + Cached + SReclaimable - Shmem`) |
 | `free` | `vm.page_free_count` | `MemFree` |
-| `inactive` | `None` | `Inactive` |
-| `wired` | `None` | `None` |
-| `compressed` | `None` | `Zswap` (5.19 and later, with zswap) |
+| `inactive` | `None`: no sysctl has it | `Inactive` |
+| `wired` | `None`: no sysctl has it | `None` |
+| `compressed` | `vm.compressor_bytes_used`, in bytes | `Zswap` (5.19 and later, with zswap) |
 | `swap_used` | `vm.swapusage`'s used | `SwapTotal - SwapFree` |
+| `compressed_stored` | `vm.compressor_segment_pages_compressed`, in pages (macOS 15 and later) | `None` |
+| `anonymous` | `vm.page_pageable_internal_count`, in pages | `None` |
+| `file_backed` | `vm.page_pageable_external_count`, in pages | `None` |
+| `speculative` | `vm.page_speculative_count`, in pages | `None` |
+| `purgeable` | `vm.page_purgeable_count`, in pages | `None` |
+| `swap_total`, `swap_encrypted` | `vm.swapusage` | `None` |
+| `pressure_level` | `kern.memorystatus_vm_pressure_level`: 1 `Normal`, 2 `Warning`, 4 `Critical` | `None` |
+| `free_percent` | `kern.memorystatus_level`, 0 to 100 | `None` |
+
+`Memory` is `#[non_exhaustive]`: more fields may come. Reading fields is unaffected; code outside this
+crate can't build one with a struct literal (change a `Memory::default()` instead) and needs `..` in a
+pattern.
+
+On macOS, a sysctl that is missing, fails or answers with a size other than 4 or 8 bytes gives `None`.
+So does a part above `total` (`compressed_stored` may be: it counts what was swapped out too), more swap
+used than there is, and a percentage above 100. `free` or `available` above `total` is an `Error`: work
+is admitted on it. A pressure level other than 1, 2 and 4 is `PressureLevel::Other` with its number:
+unknown, not normal.
 
 macOS's counts are pages of `host_page_size` (16 KiB on Apple Silicon), read with `sysctlbyname` on
-every call. They are live. `host_statistics64(HOST_VM_INFO64)`, which `vm_stat` uses, is
-rate-limited for an unentitled process: after a few rapid calls it returns the counts it gave
-before, for about a second, and a process started meanwhile gets them too. That is why `memory()`
-doesn't use it, and why `inactive`, `wired` and `compressed`, which only it gives, are `None` on
-macOS. The three counts are read one after another, not as one snapshot, so a page that moved
-between two reads can be counted twice or not at all: a few pages against millions, accepted.
+every call. They are live, and need no root. `host_statistics64(HOST_VM_INFO64)`, which `vm_stat` uses,
+is rate-limited for every process that isn't one of Apple's own (a "platform binary", as `vm_stat` is):
+the kernel answers 2 to 10 calls a second, a number it draws anew each time, counted over all those
+processes together, and gives the rest the last answer until the second is over (`rate_limit_host_statistics`
+in [xnu](https://github.com/apple-oss-distributions/xnu)'s `osfmk/kern/host.c`, in macOS 11's source
+and in 26's). On 2026-12-22 on the machine below, 60 calls about 28 ms apart, with 16 MiB touched before each,
+got 10 fresh answers, then the same one for 0.75 s, then 6 fresh ones, then the same one again;
+`vm.page_free_count` moved every time. A process started right after got the old answer too. That is
+why `memory()` doesn't use it, and why `inactive` and `wired`, which no sysctl gives, are `None` on macOS.
+The counts are read one after another, not as one snapshot, so a page that moved between two reads can be
+counted twice or not at all: a few pages against millions, accepted.
 
 `vm.page_free_count` is the free pages without the speculative ones (file pages read ahead), the
 same as `vm_stat`'s "Pages free"; the speculative pages are file-backed and in
@@ -72,6 +95,43 @@ Files" (`external + purgeable`), the free pages and a few pages the VM doesn't m
 `available` is the first two. Inactive anonymous pages are left out: to reclaim one the kernel
 compresses or swaps it. `memory_pressure`'s "free percentage" (`kern.memorystatus_level`) counts all
 anonymous pages in, as compressible, and is higher.
+
+`compressed` is the compressed data itself, the segments in RAM only. The pages the compressor holds
+(`vm_stat`'s "Pages occupied by compressor", Activity Monitor's "Compressed") also have gaps between the
+data, and no sysctl counts them: on 2026-12-22 `compressed` was 515,883,008 bytes and the pages
+575,012,864, 11% more. `compressed_stored` is what that data was before, `vm_stat`'s "Pages stored in
+compressor", so `compressed_stored / compressed` is how well it compresses, as long as nothing is
+swapped out. `anonymous`, `file_backed` and `speculative` are `vm_stat`'s "Anonymous pages",
+"File-backed pages" and "Pages speculative", the first two less the pages on per-CPU queues.
+The sysctls, `vm_stat` and `memory_pressure -Q`, one right after the other on 2026-12-22 at 19:30 UTC
+on the machine below:
+
+| | sysctl | tool |
+|---|---|---|
+| `compressed_stored` | 95,234 pages | 95,234 |
+| `anonymous` | 905,524 pages | 907,280 |
+| `file_backed` | 537,179 pages | 537,207 |
+| `speculative` | 88,125 pages | 88,149 |
+| `purgeable` | 8,390 pages | 8,390 |
+| `free_percent` | 96 | 96% |
+
+`footprint` shows single processes' memory and has no count of the compressor's.
+
+Since when, from xnu's source: `vm.compressor_bytes_used` and `kern.memorystatus_vm_pressure_level` are in
+OS X 10.9's and in 26's; `vm.page_pageable_internal_count` and `vm.page_speculative_count` are in macOS
+10.13's; `vm.compressor_segment_pages_compressed` is in 15.0's and
+not in 14.6's. None is compiled for one processor only. On Intel a page is 4 KiB. This was run on Apple
+Silicon only, not on an Intel Mac or an older macOS.
+
+**No test makes the compressed counts move.** A process can't have its own memory compressed on a release
+kernel: `madvise(MADV_PAGEOUT)` and `vm_behavior_set(VM_BEHAVIOR_PAGEOUT)` are compiled into Apple's
+internal kernels only (tried on 2026-12-22: "Operation not supported", and `KERN_INVALID_ARGUMENT`), and
+`msync(MS_DEACTIVATE)` on 64 MiB compressed nothing. The way left that is known here is to fill the RAM,
+which a test must not do. The live test compares the counts with `vm_stat`'s instead, `compressed_stored`
+to the page. They are the kernel's own counters, not a cached answer: over some minutes of that day,
+while no test ran, `compressed_stored` went from 95,259 pages to 95,234, as `vm_stat`'s did, and
+`compressed` from 515,997,696 bytes to 515,883,008. `pressure_level` was 1 and `free_percent` 95 or 96
+all along, so a change of level has not been seen here.
 
 On 2026-12-21 at 05:20 UTC, on the machine below, the sysctls and then `vm_stat` read the same file
 cache and purgeable pages to the page (1,225,419 and 1,225,420; 56,498) and free pages 145 apart
@@ -100,15 +160,23 @@ cargo build --release --example sample_cost && /usr/bin/time -p target/release/e
 
 At 1 Hz that is about 4 ppm of one core.
 
-One `memory()` on macOS takes **about 15 µs** when read once a second, as a daemon does, and 7.6 µs
-as the one call of a fresh process. Measured on 2026-12-21 between 05:18 and 05:20 UTC on the same
-M3 Max, macOS 26.6.2, 1-minute load about 6, wall time around each call:
+One `memory()` on macOS takes **about 15 to 19 µs** when read once a second, as a daemon does, and 18 µs
+as the one call of a fresh process. Measured on 2026-12-22 between 19:41 and 19:49 UTC on the same
+M3 Max, macOS 26.6.2, 1-minute load 11 to 14, wall time around each call, beside the version before
+`compressed`, `pressure_level` and the other new parts, which read three sysctls by name instead of nine:
 
-- One process, 30 readings 1 s apart: the first 6.9 µs, the other 29 a median of 15.0 µs and at
-  most 62.3 µs. A reading after a second asleep finds the caches cold.
-- 30 fresh processes 1.1 s apart, one reading each: a median of 7.6 µs, 6.1 to 20.4 µs.
-- Back to back, 200,000 readings, three runs: 2.6 µs of wall time and 0.51 to 0.52 s of user plus
-  system time (2.6 µs of CPU a reading, 84% in the kernel). That is the warm floor.
+| | before | now |
+|---|---|---|
+| One process, 30 readings 1 s apart, two runs: the median after the first | 11.4 and 9.0 µs | 19.0 and 15.4 µs |
+| The first of those | 7.0 and 7.1 µs | 17.7 and 19.5 µs |
+| 30 fresh processes 1.1 s apart, one reading each: the median | 7.5 µs | 18.2 µs |
+| Back to back, 200,000 readings, three runs: CPU a reading, the warm floor | 2.6 to 2.8 µs | 4.3 to 4.6 µs |
+
+A reading after a second asleep finds the caches cold. The first reading also asks for each sysctl's number;
+later ones use it, which is why nine cost less than twice three. (Read by name each time, the warm floor was
+9.2 µs.) `cpu_times`, `cores` and `load_average` read none of this, so a caller that needs only the CPU
+doesn't pay for it: `sample_cost` took the same before and after in the same minute (0.96 to 1.00 s and
+0.94 to 1.00 s of CPU for 200,000 samples).
 
 ```bash
 cargo build --release --example memory_cost
@@ -117,6 +185,6 @@ for i in $(seq 30); do target/release/examples/memory_cost 1 0; sleep 1.1; done
 /usr/bin/time -p target/release/examples/memory_cost 200000
 ```
 
-At 1 Hz that is about 15 ppm of one core.
+At 1 Hz that is under 20 ppm of one core.
 
 Linux has not been measured yet.
