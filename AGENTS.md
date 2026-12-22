@@ -11,8 +11,8 @@ pressure level; on Linux, the cgroup v2 limits on the process and the pressure (
   size of the repository.
 - Never report success for work that didn't happen: a table that can't be read or is of an unexpected
   shape is an `Error`, never fewer cores. Only `busy_since` leaves a core out, and counts it (README).
-  A cgroup limit that can't be read is an `Error`, never "no limit"; only a missing limit file is.
   An unusable part of `Memory` is `None`, never 0.
+  A cgroup limit that can't be read is an `Error`, never "no limit"; only a missing limit file is.
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
 - `unsafe` only in `src/sys.rs`, the FFI, each block with a `SAFETY:` comment; the crate denies it
