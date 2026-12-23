@@ -248,3 +248,89 @@ mod tests {
         assert_eq!([Some(0), Some(100), Some(101), Some(356), None].map(percent), [Some(0), Some(100), None, None, None]);
     }
 }
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// A count: mostly small, sometimes anything, sometimes missing.
+    fn count() -> impl Strategy<Value = Option<u64>> {
+        prop_oneof![
+            1 => Just(None),
+            4 => (0..100_000_000_u64).prop_map(Some),
+            2 => any::<u64>().prop_map(Some),
+        ]
+    }
+
+    fn counts() -> impl Strategy<Value = Counts> {
+        let swap = prop::option::of((any::<u64>(), any::<u64>(), any::<bool>()).prop_map(|(total, used, encrypted)| Swap {
+            total,
+            used,
+            encrypted,
+        }));
+        (count(), count(), count(), count(), count(), count(), count(), swap, count(), count()).prop_map(
+            |(free, external, purgeable, internal, speculative, compressed_bytes, stored, swap, pressure_level, free_percent)| Counts {
+                free,
+                external,
+                purgeable,
+                internal,
+                speculative,
+                compressed_bytes,
+                stored,
+                swap,
+                pressure_level,
+                free_percent,
+            },
+        )
+    }
+
+    fn page_size() -> impl Strategy<Value = u64> {
+        prop_oneof![Just(4096_u64), Just(16_384), any::<u64>()]
+    }
+
+    proptest! {
+        #[test]
+        fn available_and_free_are_within_total_and_a_part_is_none_not_wrong(
+            c in counts(),
+            page in page_size(),
+            total in prop_oneof![1 << 20..(1_u64 << 40), any::<u64>()],
+        ) {
+            if let Ok(m) = memory(&c, page, total) {
+                    prop_assert_eq!(m.total, total);
+                    prop_assert!(m.available.is_none_or(|a| a <= total), "{m:?}");
+                    prop_assert!(m.free.is_none_or(|f| f <= total), "{m:?}");
+                    // Unknown stays unknown: no count, no number.
+                    prop_assert_eq!(m.free.is_some(), c.free.is_some());
+                    prop_assert_eq!(
+                        m.available.is_some(),
+                        c.free.is_some() && c.external.is_some() && c.purgeable.is_some(),
+                    );
+                    for part in [m.compressed, m.anonymous, m.file_backed, m.speculative, m.purgeable] {
+                        prop_assert!(part.is_none_or(|p| p <= total), "{m:?}");
+                    }
+                    prop_assert!(m.swap_used.zip(m.swap_total).is_none_or(|(u, t)| u <= t), "{m:?}");
+                    prop_assert!(m.free_percent.is_none_or(|p| p <= 100), "{m:?}");
+            }
+        }
+
+        #[test]
+        fn a_page_size_of_0_is_an_error(c in counts(), total in any::<u64>()) {
+            prop_assert!(memory(&c, 0, total).is_err());
+        }
+
+        /// The sum of free, file cache and purgeable pages, when it fits, is `available`.
+        #[test]
+        fn available_is_free_plus_external_plus_purgeable(
+            free in 0..1_000_000_u64,
+            external in 0..1_000_000_u64,
+            purgeable in 0..1_000_000_u64,
+            page in prop_oneof![Just(4096_u64), Just(16_384)],
+        ) {
+            let c = Counts { free: Some(free), external: Some(external), purgeable: Some(purgeable), ..Counts::default() };
+            let m = memory(&c, page, 1 << 40).unwrap();
+            prop_assert_eq!(m.available, Some(free.saturating_add(external).saturating_add(purgeable).saturating_mul(page)));
+        }
+    }
+}

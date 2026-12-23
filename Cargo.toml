@@ -12,6 +12,11 @@ publish = false
 # The system calls: Mach, sysctl and getloadavg on macOS, sysconf on Linux. Only in src/sys.rs.
 libc = { version = "0.2.192", default-features = false }
 
+[dev-dependencies]
+# Property tests of the parsers and `busy_since` over generated input. `std` only: no forking, timeouts
+# or file persistence of failures (a failing case is pinned as a named regression test instead).
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
 [lints.rust]
 # `deny`, not `forbid`: src/sys.rs, the one module of FFI, allows it.
 unsafe_code = "deny"

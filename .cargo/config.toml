@@ -2,3 +2,8 @@
 c = "check --all-targets"
 lint = "clippy --all-targets -- -D warnings"
 t = "nextest run"
+
+[env]
+# A failing property case is pinned as a named test, not saved to a proptest-regressions/ file: tests
+# write only under CARGO_TARGET_TMPDIR.
+PROPTEST_DISABLE_FAILURE_PERSISTENCE = "true"

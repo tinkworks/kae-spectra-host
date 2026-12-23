@@ -238,3 +238,99 @@ SUnreclaim:        20000 kB
         }
     }
 }
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// A value as the kernel writes it, or one that isn't.
+    fn kib() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => (0..=u64::MAX / 1024).prop_map(|n| format!("{n} kB")),
+            1 => any::<u64>().prop_map(|n| format!("{n} kB")),
+            1 => "[ 0-9kBMg-]{0,12}",
+        ]
+    }
+
+    fn lines(names: &[&str], values: Vec<Option<String>>) -> String {
+        names.iter().zip(values).filter_map(|(n, v)| v.map(|v| format!("{n}: {v:>12}\n"))).collect()
+    }
+
+    const NAMES: [&str; 11] =
+        ["MemTotal", "MemFree", "MemAvailable", "Buffers", "Cached", "Shmem", "SReclaimable", "Inactive", "SwapTotal", "SwapFree", "Zswap"];
+
+    /// A value and the `MemTotal` it fits under, so most generated files are readable.
+    fn file() -> impl Strategy<Value = String> {
+        let total = 1..=u64::MAX / 4096;
+        total.prop_flat_map(|t| {
+            let part = prop::option::weighted(0.8, (0..=t).prop_map(|n| format!("{n} kB")));
+            let any = prop::option::weighted(0.8, kib());
+            (Just(t), prop::collection::vec(part, 10), prop::collection::vec(any, 10)).prop_map(|(t, parts, anys)| {
+                let mut values = vec![Some(format!("{t} kB"))];
+                values.extend(parts.into_iter().zip(anys).map(|(p, a)| if t % 7 == 0 { a } else { p }));
+                lines(&NAMES, values)
+            })
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn parse_is_never_a_panic(raw in prop::collection::vec(any::<u8>(), 0..512)) {
+            let _ = parse(&raw);
+        }
+
+        #[test]
+        fn parse_is_never_a_panic_on_text_like_it(
+            raw in prop::collection::vec(
+                (prop::sample::select(NAMES.to_vec()), kib()).prop_map(|(n, v)| format!("{n}: {v}\n")),
+                0..14,
+            ),
+        ) {
+            let _ = parse(raw.concat().as_bytes());
+        }
+
+        /// Whatever the file, a reading has the memory available and free within the total, and swap
+        /// used within the swap.
+        #[test]
+        fn available_and_free_are_within_total(raw in file()) {
+            if let Ok(m) = parse(raw.as_bytes()) {
+                prop_assert!(m.available.is_some_and(|a| a <= m.total), "{raw}\n{m:?}");
+                prop_assert!(m.free.is_some_and(|f| f <= m.total), "{raw}\n{m:?}");
+            }
+        }
+
+        #[test]
+        fn the_estimate_without_memavailable_is_within_total_too(
+            total in 1..=u64::MAX / 4096,
+            free in any::<u32>(),
+            buffers in any::<u32>(),
+            cached in any::<u32>(),
+            shmem in any::<u32>(),
+            reclaimable in prop::option::of(any::<u32>()),
+        ) {
+            let mut raw = format!("MemTotal: {total} kB\nMemFree: {free} kB\nBuffers: {buffers} kB\nCached: {cached} kB\nShmem: {shmem} kB\n");
+            if let Some(r) = reclaimable {
+                raw.push_str(&format!("SReclaimable: {r} kB\n"));
+            }
+            if let Ok(m) = parse(raw.as_bytes()) {
+                prop_assert!(m.available.is_some_and(|a| a <= m.total), "{raw}\n{m:?}");
+            }
+        }
+
+        #[test]
+        fn a_file_that_fits_is_read(
+            total in 1..=u64::MAX / 4096,
+            free_pct in 0..=100_u64,
+            avail_pct in 0..=100_u64,
+        ) {
+            let pct = |p: u64| total.saturating_mul(p).checked_div(100).unwrap_or(0);
+            let raw = format!("MemTotal: {total} kB\nMemFree: {} kB\nMemAvailable: {} kB\n", pct(free_pct), pct(avail_pct));
+            let m = parse(raw.as_bytes()).unwrap();
+            prop_assert_eq!(m.total, total.saturating_mul(1024));
+            prop_assert_eq!(m.free, Some(pct(free_pct).saturating_mul(1024)));
+            prop_assert_eq!(m.available, Some(pct(avail_pct).saturating_mul(1024)));
+        }
+    }
+}
