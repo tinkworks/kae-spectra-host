@@ -22,7 +22,9 @@ pressure level; on Linux, the cgroup v2 limits on the process and the pressure (
   `src/meminfo.rs`, `src/vmstat.rs`, `src/cgroup.rs` (its files read through a function the caller passes),
   `src/psi.rs`. Only the
   glue is gated by `target_os`.
-- Unit tests live in the module; `src/live.rs` reads this host's counters and checks them against wall
+- Unit tests live in the module, and so do the property tests of the pure parsers and `busy` (proptest, a `props`
+  module beside `tests`): a failing case is pinned as a named test in `tests`, never saved to a regressions file.
+  `src/live.rs` reads this host's counters and checks them against wall
   time, `available_parallelism`, the CPU its own threads spin and the memory it maps. Tests write only under
   `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.

@@ -167,3 +167,84 @@ softirq 1018 0 0 0 0 0 0 0 0 0 0
         assert!(parse_loadavg(&[0xff, b' ', b'1']).is_err());
     }
 }
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// A `cpu` line (`id` `None`) or a `cpuN` line with `n` counters.
+    fn line(id: Option<u32>, counters: &[u64]) -> String {
+        let name = id.map(|i| i.to_string()).unwrap_or_default();
+        let nums: Vec<String> = counters.iter().map(u64::to_string).collect();
+        format!("cpu{name}  {}\n", nums.join(" "))
+    }
+
+    proptest! {
+        #[test]
+        fn parse_stat_is_never_a_panic(raw in prop::collection::vec(any::<u8>(), 0..512)) {
+            let _ = parse_stat(&raw);
+        }
+
+        /// Text shaped like /proc/stat, with fields cut, doubled and garbled.
+        #[test]
+        fn parse_stat_is_never_a_panic_on_text_like_it(
+            raw in "((cpu[0-9]{0,3}|intr|x)( [0-9a-z-]{0,22}){0,12}\n){0,8}",
+        ) {
+            let _ = parse_stat(raw.as_bytes());
+        }
+
+        #[test]
+        fn parse_stat_reads_what_it_is_given(
+            total in prop::collection::vec(any::<u64>(), 4..12),
+            cores in prop::collection::btree_map(any::<u32>(), prop::collection::vec(any::<u64>(), 4..12), 1..8),
+        ) {
+            let mut raw = line(None, &total);
+            // Reversed: the file's order doesn't matter, the result is by id.
+            for (id, c) in cores.iter().rev() {
+                raw.push_str(&line(Some(*id), c));
+            }
+            raw.push_str("intr 1 2 3\n");
+            let (t, parsed) = parse_stat(raw.as_bytes()).unwrap();
+            prop_assert_eq!(t.n, total.len().min(STATES));
+            prop_assert_eq!(&t.v[..t.n], &total[..t.n]);
+            prop_assert!(t.v[t.n..].iter().all(|&v| v == 0));
+            let ids: Vec<u32> = parsed.iter().map(|c| c.0).collect();
+            prop_assert_eq!(ids, cores.keys().copied().collect::<Vec<_>>());
+            for ((_, ticks), want) in parsed.iter().zip(cores.values()) {
+                prop_assert_eq!(&ticks.v[..ticks.n], &want[..ticks.n]);
+            }
+        }
+
+        #[test]
+        fn a_core_twice_is_an_error(id in any::<u32>(), c in prop::collection::vec(any::<u64>(), 4..9)) {
+            let raw = format!("{}{}{}", line(None, &c), line(Some(id), &c), line(Some(id), &c));
+            prop_assert!(parse_stat(raw.as_bytes()).is_err());
+        }
+
+        #[test]
+        fn a_line_of_fewer_than_4_counters_is_an_error(c in prop::collection::vec(any::<u64>(), 0..4)) {
+            let raw = format!("{}{}", line(None, &c), line(Some(0), &[1, 2, 3, 4]));
+            prop_assert!(parse_stat(raw.as_bytes()).is_err());
+        }
+
+        #[test]
+        fn parse_loadavg_is_finite_and_not_negative(raw in prop::collection::vec(any::<u8>(), 0..64)) {
+            if let Ok(l) = parse_loadavg(&raw) {
+                for v in [l.one, l.five, l.fifteen] {
+                    prop_assert!(v.is_finite() && v >= 0.0, "{l:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn parse_loadavg_is_finite_and_not_negative_on_text_like_it(raw in "[-+0-9a-zA-Z. /]{0,48}") {
+            if let Ok(l) = parse_loadavg(raw.as_bytes()) {
+                for v in [l.one, l.five, l.fifteen] {
+                    prop_assert!(v.is_finite() && v >= 0.0, "{l:?}");
+                }
+            }
+        }
+    }
+}

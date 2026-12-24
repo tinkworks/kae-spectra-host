@@ -337,3 +337,158 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod props {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn core(user: u64, system: u64, idle: u64) -> Ticks {
+        let mut t = Ticks { v: [0; STATES], n: 4 };
+        t.v[USER] = user;
+        t.v[SYSTEM] = system;
+        t.v[IDLE] = idle;
+        t
+    }
+
+    fn counters(width: Width, cores: Vec<(u32, Ticks)>) -> Counters {
+        Counters { hz: 100, width, cores }
+    }
+
+    fn ticks() -> impl Strategy<Value = Ticks> {
+        (prop::array::uniform8(any::<u64>()), 4..=STATES).prop_map(|(mut v, n)| {
+            v[n..].fill(0);
+            Ticks { v, n }
+        })
+    }
+
+    /// Ticks whose counters are small, so that two readings of them are comparable.
+    fn small_ticks() -> impl Strategy<Value = Ticks> {
+        (prop::array::uniform8(0..10_000_u64), 4..=STATES).prop_map(|(mut v, n)| {
+            v[n..].fill(0);
+            Ticks { v, n }
+        })
+    }
+
+    fn cores(ticks: impl Strategy<Value = Ticks>) -> impl Strategy<Value = Vec<(u32, Ticks)>> {
+        prop::collection::btree_map(0..64_u32, ticks, 0..8).prop_map(BTreeMap::into_iter).prop_map(Iterator::collect)
+    }
+
+    fn width() -> impl Strategy<Value = Width> {
+        prop_oneof![Just(Width::U32), Just(Width::U64)]
+    }
+
+    fn wall() -> impl Strategy<Value = Duration> {
+        prop_oneof![
+            (0..=u64::MAX, 0..1_000_000_000_u32).prop_map(|(s, n)| Duration::new(s, n)),
+            (0..5_000_u64).prop_map(Duration::from_millis),
+        ]
+    }
+
+    fn check(a: &Counters, b: &Counters, wall: Duration) -> Result<(), TestCaseError> {
+        let out = busy(a, b, wall);
+        prop_assert_eq!(out.cores, out.per_core.len());
+        prop_assert!(out.busy.is_finite() && out.busy >= 0.0, "{out:?}");
+        #[expect(clippy::cast_precision_loss, reason = "at most a few cores")]
+        let bound = out.cores as f64;
+        prop_assert!(out.busy <= bound, "{out:?}");
+        prop_assert!(out.per_core.iter().all(|c| (0.0..=1.0).contains(&c.busy)), "{out:?}");
+        prop_assert!(out.per_core.windows(2).all(|w| w[0].id < w[1].id), "{out:?}");
+        // Every core of either reading is compared or left out, and a core in both is one or the other.
+        prop_assert!(out.cores.saturating_add(out.left_out) >= a.cores.len().max(b.cores.len()), "{out:?}");
+        prop_assert_eq!(out.interval, wall);
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn busy_is_within_the_cores_for_any_readings(
+            hz in prop_oneof![Just(0_u64), Just(100), 0..=u64::MAX],
+            hz_later in prop::option::of(0..=u64::MAX),
+            w1 in width(),
+            w2 in width(),
+            a in cores(ticks()),
+            b in cores(ticks()),
+            wall in wall(),
+        ) {
+            let earlier = Counters { hz, width: w1, cores: a };
+            let later = Counters { hz: hz_later.unwrap_or(hz), width: w2, cores: b };
+            check(&earlier, &later, wall)?;
+        }
+
+        #[test]
+        fn busy_is_within_the_cores_for_readings_that_compare(
+            w in width(),
+            a in cores(small_ticks()),
+            b in cores(small_ticks()),
+            millis in 0..5_000_u64,
+        ) {
+            let earlier = Counters { hz: 100, width: w, cores: a };
+            let later = Counters { hz: 100, width: w, cores: b };
+            check(&earlier, &later, Duration::from_millis(millis))?;
+        }
+
+        /// Counters of 32 bits that wrap between two readings: the share is what the ticks gained say,
+        /// whichever side of 2^32 each reading is on.
+        #[test]
+        fn a_32_bit_wrap_is_read_across(
+            // Mostly just below 2^32, where a wrap is.
+            start in prop_oneof![0..=u64::from(u32::MAX), (u64::from(u32::MAX).saturating_sub(300))..=u64::from(u32::MAX)],
+            busy_gain in 0..150_u64,
+            idle_gain in 0..150_u64,
+        ) {
+            let at = |gain: u64, from: u64| from.wrapping_add(gain) & u64::from(u32::MAX);
+            let (mut then, mut now) = (core(0, 0, 0), core(0, 0, 0));
+            then.v[USER] = start;
+            then.v[IDLE] = start;
+            now.v[USER] = at(busy_gain, start);
+            now.v[IDLE] = at(idle_gain, start);
+            let a = counters(Width::U32, vec![(0, then)]);
+            let b = counters(Width::U32, vec![(0, now)]);
+            let out = busy(&a, &b, SECOND);
+            let all = busy_gain.saturating_add(idle_gain);
+            if all == 0 {
+                prop_assert_eq!((out.cores, out.left_out), (0, 1));
+            } else {
+                prop_assert_eq!((out.cores, out.left_out), (1, 0));
+                #[expect(clippy::cast_precision_loss, reason = "tests: small numbers")]
+                let expected = busy_gain as f64 / all as f64;
+                prop_assert!((out.busy - expected).abs() < 1e-12, "{out:?} {expected}");
+            }
+        }
+
+        #[test]
+        fn a_reading_against_itself_compares_no_core(w in width(), a in cores(ticks()), wall in wall()) {
+            let c = Counters { hz: 100, width: w, cores: a };
+            let out = busy(&c, &c, wall);
+            prop_assert_eq!((out.cores, out.busy), (0, 0.0));
+            prop_assert_eq!(out.left_out, c.cores.len());
+        }
+
+        #[test]
+        fn duration_is_exact_and_none_only_for_a_zero_rate(t in any::<u64>(), hz in any::<u64>()) {
+            let d = duration(t, hz);
+            // u64 ticks at 1 Hz are u64 seconds: only a zero rate gives no time.
+            prop_assert_eq!(d.is_none(), hz == 0);
+            if let Some(d) = d {
+                let exact = u128::from(t).saturating_mul(NANOS_PER_SEC).checked_div(u128::from(hz));
+                prop_assert_eq!(Some(d.as_nanos()), exact);
+            }
+        }
+
+        #[test]
+        fn times_is_never_a_panic(t in ticks(), hz in any::<u64>()) {
+            let out = times(&t, hz);
+            prop_assert_eq!(out.is_none(), hz == 0);
+            if let Some(out) = out {
+                prop_assert_eq!(out.iowait.is_some(), t.n > IOWAIT);
+                prop_assert_eq!(out.steal.is_some(), t.n > STEAL);
+            }
+        }
+    }
+}
