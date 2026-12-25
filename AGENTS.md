@@ -36,8 +36,10 @@ cargo fmt --check && cargo lint && cargo t
 cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings  # on a Mac: the Linux glue
 ```
 
-CI runs on Linux only and lints the macOS glue with `--target aarch64-apple-darwin`; the live tests on
-macOS run where a change to `src/darwin.rs` or `src/sys.rs` is made, on a Mac.
+CI runs on Linux only and lints the macOS glue with `--target aarch64-apple-darwin`. The live tests on macOS run in
+mek's check (`mek/pull-request.js`) on the owner's Mac, on each pull request that isn't from a fork. That job is
+advisory: when it says "No machine", no Mac ran them, and a change to `src/darwin.rs` or `src/sys.rs` is tested by
+hand on one.
 
 CI also runs `scripts/limits-in-scope.sh`: `examples/limits` in a systemd scope with cgroup v2 limits set, checked against
 them (it needs a v2 host and sudo).
