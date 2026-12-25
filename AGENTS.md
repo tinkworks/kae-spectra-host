@@ -39,6 +39,9 @@ cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings  # o
 CI runs on Linux only and lints the macOS glue with `--target aarch64-apple-darwin`; the live tests on
 macOS run where a change to `src/darwin.rs` or `src/sys.rs` is made, on a Mac.
 
+CI also runs `scripts/limits-in-scope.sh`: `examples/limits` in a systemd scope with cgroup v2 limits set, checked against
+them (it needs a v2 host and sudo).
+
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
 shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and
 lock-rules, released binaries that `scripts/pinned-binary.sh` downloads and checks; they are copied from the

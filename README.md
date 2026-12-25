@@ -239,8 +239,7 @@ systemd-run --scope -p CPUQuota=150% -p MemoryMax=1G cargo nextest run
 On cgroup v1, on 2026-12-25 at 00:44 UTC on a hybrid host (a virtual machine with 4 vCPUs of an Intel
 Xeon at 2.10 GHz, Linux 6.18), in cgroups made with the commands below, `limits` printed `1.5 cores
 (150ms of 100ms)`, `2 cores [0, 2]` and `max=2048` MiB, each from `/build/job`, with `whole_path=true`. The
-tests pass in them too. `memory.high`, `memory.swap.max` and v2's cpuset were not on that host, and
-no run with one of them set was made: only the unit tests cover their values.
+tests pass in them too.
 
 ```bash
 cd /sys/fs/cgroup && own=memory$(sed -n 's/^[0-9]*:memory://p' /proc/self/cgroup)  # as root
@@ -251,6 +250,17 @@ echo 0-2 > cpuset/build/cpuset.cpus; echo 0,2 > cpuset/build/job/cpuset.cpus
 echo 3G > $own/build/memory.limit_in_bytes; echo 2G > $own/build/job/memory.limit_in_bytes
 for d in cpu cpuset $own; do echo $$ > $d/build/job/cgroup.procs; done
 cd - && target/release/examples/limits 5000
+```
+
+`memory.high`, `memory.swap.max` and v2's cpuset, on 2026-12-25 at 03:17 UTC on a GitHub-hosted runner (image
+`ubuntu-26.04`, 20261214.36.1), in a systemd scope below a slice: with 512 MiB, 256 MiB and cores 0-1 on the
+scope, and 1 GiB, 512 MiB and core 1 on the slice, `limits` printed `high=512`, `max=256` and `1 cores [1]`, each
+from the scope; with larger limits on the scope, `high=1024` and `max=512` from the slice. Nothing was swapped out
+in these runs: `memory.swap.current` was 0. CI repeats them on every pull request:
+
+```bash
+cargo build --release --example limits
+scripts/limits-in-scope.sh target/release/examples/limits  # cgroup v2 with systemd, sudo and two cores
 ```
 
 ## Cost
