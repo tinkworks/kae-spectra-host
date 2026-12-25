@@ -2,9 +2,9 @@
 //! (and Linux's iowait, irq, softirq and steal), the busy cores between two readings, the online
 //! cores, the load average, the memory available and, on macOS, how much is compressed and the
 //! kernel's pressure level. From `host_processor_info`, `getloadavg` and live sysctls on macOS,
-//! `/proc/stat`, `/proc/loadavg` and `/proc/meminfo` on Linux. On Linux also the cgroup v2 limits on
-//! this process ([`cpu_limit`], [`memory_limit`]) and the pressure stall information ([`pressure`],
-//! [`cgroup_pressure`]).
+//! `/proc/stat`, `/proc/loadavg` and `/proc/meminfo` on Linux. On Linux also the cgroup limits on
+//! this process ([`cpu_limit`], [`cpuset`], [`memory_limit`], [`memory_high`], [`swap_limit`]) and the
+//! pressure stall information ([`pressure`], [`cgroup_pressure`]).
 //!
 //! ```
 //! # fn main() -> Result<(), kae_spectra_host::Error> {
@@ -255,13 +255,15 @@ pub enum PressureLevel {
     Other(u32),
 }
 
-/// A cgroup limit on this process, from [`cpu_limit`] or [`memory_limit`].
+/// A cgroup limit on this process, from [`cpu_limit`], [`cpuset`], [`memory_limit`], [`memory_high`] or
+/// [`swap_limit`].
 ///
 /// A limit set on a cgroup holds for every cgroup below it, so the cgroups from this process's up to
 /// the highest one visible are read, and `limit` is the smallest. A cgroup whose controller is not
 /// enabled (no `cpu.max` or `memory.max` file) sets none. A file that can't be read is an
 /// [`Error`], never `None`. `None` is "no limit on the cgroups visible": only with `whole_path` is it
-/// "no limit". `memory.high`, which throttles, and `cpuset.cpus` are not read.
+/// "no limit". Each call reads one kind of limit: a cgroup with only a `memory.high` has none for
+/// [`memory_limit`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CgroupLimit<T> {
     /// The smallest limit on this process's cgroup or a visible one above it; `None` when none of them
@@ -274,7 +276,8 @@ pub struct CgroupLimit<T> {
     pub whole_path: bool,
 }
 
-/// A CPU bandwidth limit: `cpu.max`, `quota` of CPU time in every `period` of wall time.
+/// A CPU bandwidth limit: `cpu.max`, `quota` of CPU time in every `period` of wall time. On cgroup v1
+/// `cpu.cfs_quota_us` and `cpu.cfs_period_us`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CpuQuota {
     /// `quota / period`: the cores' worth of time the cgroup may use, a fraction when the quota is
@@ -295,6 +298,9 @@ pub struct CpuQuota {
 /// `memory.max` limits memory, not swap: past it the kernel reclaims, then swaps anonymous memory out
 /// if it can (`memory.swap.max` limits that), then kills. `available` is, like [`Memory::available`],
 /// what can be taken without swapping or killing. Take the smaller of the two to admit work.
+///
+/// On cgroup v1 the files are `memory.limit_in_bytes` and `memory.usage_in_bytes`, and `memory.stat`'s
+/// `total_cache` and `total_inactive_file`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryLimit {
     /// The smallest `memory.max` from this process's cgroup up, in bytes.
@@ -314,6 +320,50 @@ pub struct MemoryLimit {
     /// inactive_file` for it: that has tmpfs and shared memory in it, which can't be dropped.
     pub available: u64,
     /// The cgroup that sets `max`, as `/proc/self/cgroup` names cgroups.
+    pub cgroup: String,
+}
+
+/// A soft memory limit, from [`memory_high`]: above `memory.high` the kernel throttles the cgroup's
+/// processes and reclaims hard, but kills nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemoryHigh {
+    /// The smallest `memory.high` from this process's cgroup up, in bytes.
+    pub high: u64,
+    /// `memory.current` of the cgroup that sets `high`, as [`MemoryLimit::current`].
+    pub current: u64,
+    /// What can still be charged before a cgroup is throttled, in `[0, high]`: the least any
+    /// `memory.high` on the way up leaves, counted as [`MemoryLimit::available`] is.
+    pub available: u64,
+    /// The cgroup that sets `high`, as `/proc/self/cgroup` names cgroups.
+    pub cgroup: String,
+}
+
+/// A limit on swap, from [`swap_limit`]: `memory.swap.max`. At 0 the cgroup can't swap, so its anonymous
+/// memory can't be reclaimed at `memory.max`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SwapLimit {
+    /// The smallest `memory.swap.max` from this process's cgroup up, in bytes.
+    pub max: u64,
+    /// `memory.swap.current` of the cgroup that sets `max`: the swap it and every cgroup below it use.
+    pub current: u64,
+    /// What can still be swapped out before a limit is reached, in `[0, max]`: the least any
+    /// `memory.swap.max` on the way up leaves. The host may have less swap free.
+    pub available: u64,
+    /// The cgroup that sets `max`, as `/proc/self/cgroup` names cgroups.
+    pub cgroup: String,
+}
+
+/// The cores a cpuset leaves this process, from [`cpuset`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Cpuset {
+    /// The cores' numbers ([`Core::id`]), ascending and never empty: every online core when no cpuset
+    /// narrows them.
+    pub cpus: Vec<u32>,
+    /// The cgroup it was read from, as `/proc/self/cgroup` names cgroups: this process's, or on cgroup v2
+    /// the nearest above it with the `cpuset` controller. The one that narrowed it may be higher.
     pub cgroup: String,
 }
 
@@ -401,12 +451,12 @@ pub fn memory() -> Result<Memory, Error> {
     Err(Error::Unsupported)
 }
 
-/// The CPU bandwidth limit on this process: the smallest `cpu.max` of its cgroup v2 and those above
-/// it ([`CgroupLimit`]). It doesn't change [`cores`], which stays the cores online. On macOS there are
+/// The CPU bandwidth limit on this process: the smallest `cpu.max` of its cgroup and those above it
+/// ([`CgroupLimit`]), or cgroup v1's quota where the `cpu` controller is on v1. It doesn't change [`cores`], which stays the cores online. On macOS there are
 /// no cgroups: `limit` is `None` and `whole_path` is `true`.
 ///
-/// An error when the limit is unknown: a cgroup v1 or hybrid host whose `cpu` controller is on v1, a
-/// cgroup that can't be found under the cgroup2 mount, or a file that can't be read or parsed.
+/// An error when the limit is unknown: a cgroup that can't be found under a mount of its hierarchy, or a
+/// file that can't be read or parsed.
 pub fn cpu_limit() -> Result<CgroupLimit<CpuQuota>, Error> {
     #[cfg(target_os = "linux")]
     return linux::cpu_limit();
@@ -416,14 +466,58 @@ pub fn cpu_limit() -> Result<CgroupLimit<CpuQuota>, Error> {
     Err(Error::Unsupported)
 }
 
-/// The memory limit on this process: the smallest `memory.max` of its cgroup v2 and those above it,
-/// and what they leave ([`MemoryLimit`]). It doesn't change [`memory`], which stays the host's. On
+/// The memory limit on this process: the smallest `memory.max` of its cgroup and those above it,
+/// or `memory.limit_in_bytes` where the `memory` controller is on cgroup v1, and what they leave ([`MemoryLimit`]). It doesn't change [`memory`], which stays the host's. On
 /// macOS there are no cgroups: `limit` is `None` and `whole_path` is `true`.
 ///
 /// An error when the limit is unknown, as for [`cpu_limit`].
 pub fn memory_limit() -> Result<CgroupLimit<MemoryLimit>, Error> {
     #[cfg(target_os = "linux")]
     return linux::memory_limit();
+    #[cfg(target_os = "macos")]
+    return Ok(CgroupLimit { limit: None, whole_path: true });
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(Error::Unsupported)
+}
+
+/// The soft memory limit on this process: the smallest `memory.high` of its cgroup and those above it, and
+/// what they leave ([`MemoryHigh`]). A cgroup may have it without a `memory.max`, so it is a call beside
+/// [`memory_limit`]. Cgroup v1 has no such limit: `limit` is `None` there, as on macOS.
+///
+/// An error when the limit is unknown, as for [`cpu_limit`].
+pub fn memory_high() -> Result<CgroupLimit<MemoryHigh>, Error> {
+    #[cfg(target_os = "linux")]
+    return linux::memory_high();
+    #[cfg(target_os = "macos")]
+    return Ok(CgroupLimit { limit: None, whole_path: true });
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(Error::Unsupported)
+}
+
+/// The limit on the swap this process's cgroup uses: the smallest `memory.swap.max` of it and those above
+/// it, and what they leave ([`SwapLimit`]). On macOS there are no cgroups: `limit` is `None` and
+/// `whole_path` is `true`.
+///
+/// An error when the limit is unknown, as for [`cpu_limit`], and where the `memory` controller is on
+/// cgroup v1, which limits only memory and swap together.
+pub fn swap_limit() -> Result<CgroupLimit<SwapLimit>, Error> {
+    #[cfg(target_os = "linux")]
+    return linux::swap_limit();
+    #[cfg(target_os = "macos")]
+    return Ok(CgroupLimit { limit: None, whole_path: true });
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(Error::Unsupported)
+}
+
+/// The cores this process's cpuset leaves it ([`Cpuset`]): `cpuset.cpus.effective`, or
+/// `cpuset.effective_cpus` where the `cpuset` controller is on cgroup v1. The cpusets above are counted in
+/// it, those not visible too. `limit` is `None` when no visible cgroup has the controller, and on macOS.
+/// A process's affinity can narrow it further: [`std::thread::available_parallelism`] counts both.
+///
+/// An error when the cpuset is unknown, as for [`cpu_limit`].
+pub fn cpuset() -> Result<CgroupLimit<Cpuset>, Error> {
+    #[cfg(target_os = "linux")]
+    return linux::cpuset();
     #[cfg(target_os = "macos")]
     return Ok(CgroupLimit { limit: None, whole_path: true });
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

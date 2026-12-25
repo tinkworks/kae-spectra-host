@@ -2,8 +2,9 @@
 
 The host's CPU load and memory for macOS and Linux: busy and idle time per core, from `host_processor_info` and
 `/proc/stat`, and the memory available, from live sysctls and `/proc/meminfo`; on macOS also the
-compressed memory and the kernel's pressure level. On Linux, also the cgroup v2 limits on this process
-(`cpu.max`, `memory.max`) and the pressure stall information (PSI).
+compressed memory and the kernel's pressure level. On Linux, also the cgroup limits on this process
+(v2's `cpu.max`, `memory.max`, `memory.high`, `memory.swap.max` and cpuset, and v1's quota, memory limit
+and cpuset) and the pressure stall information (PSI).
 
 A library, `kae_spectra_host`, with one dependency (`libc`). It is not on crates.io: depend on a git revision.
 
@@ -21,6 +22,9 @@ let load = kae_spectra_host::load_average()?;    // load.one, load.five, load.fi
 let memory = kae_spectra_host::memory()?;        // memory.total, memory.available (an Option), in bytes
 let cpu = kae_spectra_host::cpu_limit()?;        // cpu.limit: the smallest cpu.max quota, None for none
 let mem = kae_spectra_host::memory_limit()?;     // mem.limit: the smallest memory.max and what is left
+let high = kae_spectra_host::memory_high()?;     // high.limit: the smallest memory.high, which throttles
+let swap = kae_spectra_host::swap_limit()?;      // swap.limit: the smallest memory.swap.max (an error on cgroup v1)
+let set = kae_spectra_host::cpuset()?;           // set.limit: the cores of the cpuset, by number
 let psi = kae_spectra_host::pressure()?;         // psi.cpu.some.avg10, ...: /proc/pressure; cgroup_pressure(): the cgroup's
 ```
 
@@ -162,13 +166,31 @@ callers see both:
 - `memory_limit()`: the smallest `memory.max` (`max`), the `memory.current` of the cgroup that sets it,
   its page cache (`file`, tmpfs and shared memory included, and `inactive_file`), and `available`: the least any `memory.max` on the way up
   leaves, counting `inactive_file` as free, the kernel's first to reclaim.
+- `memory_high()`: the same for `memory.high` (`high`, `current`, `available`), above which the kernel
+  throttles and reclaims hard but doesn't kill: a soft limit. A cgroup may have it without a `memory.max`.
+- `swap_limit()`: the smallest `memory.swap.max` (`max`), the `memory.swap.current` of the cgroup that sets
+  it, and `available`, the least any on the way up leaves.
+- `cpuset()`: the cores this process's cpuset has (`cpus`, by number), those above it counted in:
+  `cpuset.cpus.effective` of the nearest cgroup with the controller.
 - `pressure()`: `/proc/pressure/cpu`, `memory` and `io`; `cgroup_pressure()`: the cgroup's
   `cpu.pressure`, `memory.pressure` and `io.pressure`. Each has `some` and `full` (`None` for the CPU
   before 5.13) with `avg10`, `avg60`, `avg300` in percent and `total`.
 
 To admit work, take the smaller of `cores()` and `cpu_limit`'s cores, and of `memory().available` and
-`memory_limit`'s `available`. None of these sees a CPU affinity or a cpuset (`docker run --cpuset-cpus`):
-take `std::thread::available_parallelism` into account too.
+`memory_limit`'s `available` (and of `memory_high`'s, to stay clear of the throttle). `cpuset` sees
+`docker run --cpuset-cpus`, but none of these sees a CPU affinity: `std::thread::available_parallelism`
+counts both, so take it into account too.
+
+On a cgroup v1 or hybrid host each controller can be on a v1 hierarchy of its own, as
+`/proc/self/cgroup` says. The same calls then read v1's files, up to the root of the controller's mount:
+
+| | v2 | v1 |
+|---|---|---|
+| `cpu_limit` | `cpu.max` | `cpu.cfs_quota_us` (`-1`: no limit) over `cpu.cfs_period_us` |
+| `memory_limit` | `memory.max`, `memory.current`, `memory.stat`'s `file` and `inactive_file` | `memory.limit_in_bytes` (2^63 rounded down to a page: no limit), `memory.usage_in_bytes`, `memory.stat`'s `total_cache` and `total_inactive_file` |
+| `memory_high` | `memory.high` | `limit: None`: v1 has none (`memory.soft_limit_in_bytes` throttles nothing) |
+| `swap_limit` | `memory.swap.max`, `memory.swap.current` | An error: v1 limits only memory and swap together (`memory.memsw.limit_in_bytes`) |
+| `cpuset` | `cpuset.cpus.effective` | `cpuset.effective_cpus` |
 
 A limit holds for its cgroup and every cgroup below it, so every cgroup from this process's up to the
 highest one visible is read and the smallest limit wins. `available` is the least any of them leaves:
@@ -181,19 +203,21 @@ a larger limit above can leave less when other cgroups under it use it.
 | The process in the root cgroup (the root has no limit files) | `limit: None`, `whole_path: true` |
 | A cgroup namespace with its own cgroup2 mount (the path shows as `/`) | The limits from `/` down, `whole_path: false` |
 | A cgroup namespace on the host's mount (mountinfo's root is `/../..`) | An error: the cgroup can't be found |
-| The `cpu` or `memory` controller on cgroup v1 (a v1 or hybrid host) | An error: v1 is not read |
+| The controller on cgroup v1 (a v1 or hybrid host) | v1's files, above |
+| A v1 memory cgroup above with `memory.use_hierarchy` 0 (before Linux 5.11) | Its limit and those above it don't hold: not read, `whole_path: true` |
 | A file that is there but can't be read or parsed | An error |
 | PSI off (`psi=0`, or `0` written to the cgroup's `cgroup.pressure`) | An error from the pressure call |
 | `memory.current` above `memory.max` (a limit just lowered) | `available: 0` |
-| `memory.high`, `cpuset.cpus` | Not read: a cgroup with only a `memory.high` has `limit: None`, though the kernel throttles it above that |
-| Swap | Not in `available`. Past `memory.max` the kernel reclaims, swaps anonymous memory out as far as `memory.swap.max` allows, then kills |
-| macOS | `cpu_limit` and `memory_limit`: `limit: None`, `whole_path: true` (no cgroups); the pressure calls: `Error::Unsupported` |
+| Only a `memory.high` | `memory_limit`: `limit: None`; `memory_high` gives it |
+| No `cpuset` controller on the cgroups visible | `cpuset`: `limit: None` |
+| Swap | Not in `memory_limit`'s `available`. Past `memory.max` the kernel reclaims, swaps anonymous memory out as far as `memory.swap.max` allows, then kills |
+| macOS | The limit calls: `limit: None`, `whole_path: true` (no cgroups); the pressure calls: `Error::Unsupported` |
 
 `limit: None` means no limit on the cgroups visible; with `whole_path: false` there may be one above
 them. What can't be read is an `Error`, never `None` and never zero. The cgroup and the mount come from
 `/proc/self/cgroup` and `/proc/self/mountinfo`, not from a fixed `/sys/fs/cgroup`; of several mounts that
 hold the cgroup, the one that shows the most cgroups above it. `whole_path` is `false` when the highest cgroup visible has a `cgroup.events` file,
-which only the root lacks: a limit set above it is not seen. That is a container in its own cgroup
+which only the root lacks (on v1, no `cgroup.sane_behavior`, which only the root has): a limit set above it is not seen. That is a container in its own cgroup
 namespace, whose limit is usually set on its root.
 
 On 2026-12-22 between 19:00 and 19:40 UTC, on the machine of the Linux costs below, in a scope made
@@ -210,6 +234,23 @@ an error. With `0` written to the scope's `cgroup.pressure`, `cgroup_pressure` w
 cargo build --release --example limits
 systemd-run --scope -p CPUQuota=200% -p MemoryMax=1G target/release/examples/limits
 systemd-run --scope -p CPUQuota=150% -p MemoryMax=1G cargo nextest run
+```
+
+On cgroup v1, on 2026-12-25 at 00:44 UTC on a hybrid host (a virtual machine with 4 vCPUs of an Intel
+Xeon at 2.10 GHz, Linux 6.18), in cgroups made with the commands below, `limits` printed `1.5 cores
+(150ms of 100ms)`, `2 cores [0, 2]` and `max=2048` MiB, each from `/build/job`, with `whole_path=true`. The
+tests pass in them too. `memory.high`, `memory.swap.max` and v2's cpuset were not on that host, and
+no run with one of them set was made: only the unit tests cover their values.
+
+```bash
+cd /sys/fs/cgroup && own=memory$(sed -n 's/^[0-9]*:memory://p' /proc/self/cgroup)  # as root
+mkdir -p cpu/build/job cpuset/build/job $own/build/job
+echo 300000 > cpu/build/cpu.cfs_quota_us; echo 150000 > cpu/build/job/cpu.cfs_quota_us
+echo 0 > cpuset/build/cpuset.mems; echo 0 > cpuset/build/job/cpuset.mems
+echo 0-2 > cpuset/build/cpuset.cpus; echo 0,2 > cpuset/build/job/cpuset.cpus
+echo 3G > $own/build/memory.limit_in_bytes; echo 2G > $own/build/job/memory.limit_in_bytes
+for d in cpu cpuset $own; do echo $$ > $d/build/job/cgroup.procs; done
+cd - && target/release/examples/limits 5000
 ```
 
 ## Cost
@@ -273,3 +314,7 @@ time -p systemd-run --scope -q -p CPUQuota=200% -p MemoryMax=1G target/release/e
 ```
 
 At 1 Hz the four new calls take about 1 ms, 0.1% of one core, on that machine.
+
+On the cgroup v1 host above, in the same cgroups, on 2026-12-25 at 00:46 UTC, 1-minute load 0.9, three runs of
+5,000 back to back, wall time a call: `cpu_limit` 37 to 44 µs, `cpuset` 26 to 33 µs, `memory_limit` 87 to
+95 µs, `memory_high` 30 to 33 µs, `swap_limit` 24 to 25 µs (the error).
