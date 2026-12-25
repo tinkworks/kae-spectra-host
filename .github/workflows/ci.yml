@@ -103,6 +103,10 @@ jobs:
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}
+      # The tests above see whatever limits the runner has, mostly none. This sets cgroup v2 ones and reads them.
+      # nextest built the example.
+      - if: ${{ !inputs.test }}
+        run: scripts/limits-in-scope.sh target/ci/examples/limits
       # Main saves for everyone, after the tests passed.
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
