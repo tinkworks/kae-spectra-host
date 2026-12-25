@@ -8,8 +8,9 @@ await Promise.all([
   // Compiles nothing: these read the repository through GitHub's API.
   repoRules(),
   lockRules(),
-  // Every test, src/live.rs with them, on a Linux machine of mek's and on the owner's Mac (mek's docs/machines.md
-  // and docs/runners.md). ci.yml has no Mac: there the macOS glue is only linted.
+  // Every test, src/live.rs with them, on a Linux machine of mek's.
   test(),
-  test({ on: "mac" }),
+  // The same on the owner's Mac: ci.yml only lints the macOS glue. Advisory (shown, not counted) while mek's Mac
+  // runner takes no jobs by default (mek's docs/runners.md); drop `advisory` once it does.
+  test({ on: "mac", advisory: true }),
 ]);
