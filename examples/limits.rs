@@ -1,7 +1,7 @@
 //! This process's cgroup limits and the pressure, and what one call of each costs (README).
 //!
-//! `limits` prints `cpu_limit`, `memory_limit`, `pressure` and `cgroup_pressure`, an error in place of
-//! what can't be read. `limits <rounds>` then calls each `rounds` times back to back and prints the wall
+//! `limits` prints `cpu_limit`, `cpuset`, `memory_limit`, `memory_high`, `swap_limit`, `pressure` and
+//! `cgroup_pressure`, an error in place of what can't be read. `limits <rounds>` then calls each `rounds` times back to back and prints the wall
 //! time a call; the CPU caches stay warm between calls, so this is the cheapest a call gets.
 //!
 //! ```bash
@@ -24,6 +24,13 @@ fn main() {
         },
         Err(e) => println!("cpu_limit: unknown: {e}"),
     }
+    match kae_spectra_host::cpuset() {
+        Ok(l) => match l.limit {
+            Some(c) => println!("cpuset: {} cores {:?} read from {}, whole_path={}", c.cpus.len(), c.cpus, c.cgroup, l.whole_path),
+            None => println!("cpuset: none, whole_path={}", l.whole_path),
+        },
+        Err(e) => println!("cpuset: unknown: {e}"),
+    }
     match kae_spectra_host::memory_limit() {
         Ok(l) => match l.limit {
             Some(m) => println!(
@@ -40,6 +47,34 @@ fn main() {
         },
         Err(e) => println!("memory_limit: unknown: {e}"),
     }
+    match kae_spectra_host::memory_high() {
+        Ok(l) => match l.limit {
+            Some(m) => println!(
+                "memory_high: high={} current={} available={} (MiB) set by {}, whole_path={}",
+                mib(m.high),
+                mib(m.current),
+                mib(m.available),
+                m.cgroup,
+                l.whole_path
+            ),
+            None => println!("memory_high: none, whole_path={}", l.whole_path),
+        },
+        Err(e) => println!("memory_high: unknown: {e}"),
+    }
+    match kae_spectra_host::swap_limit() {
+        Ok(l) => match l.limit {
+            Some(s) => println!(
+                "swap_limit: max={} current={} available={} (MiB) set by {}, whole_path={}",
+                mib(s.max),
+                mib(s.current),
+                mib(s.available),
+                s.cgroup,
+                l.whole_path
+            ),
+            None => println!("swap_limit: none, whole_path={}", l.whole_path),
+        },
+        Err(e) => println!("swap_limit: unknown: {e}"),
+    }
     for (name, psi) in [("pressure", kae_spectra_host::pressure()), ("cgroup_pressure", kae_spectra_host::cgroup_pressure())] {
         match psi {
             Ok(p) => println!(
@@ -51,7 +86,10 @@ fn main() {
     }
     if let Some(rounds) = rounds {
         time("cpu_limit", rounds, kae_spectra_host::cpu_limit);
+        time("cpuset", rounds, kae_spectra_host::cpuset);
         time("memory_limit", rounds, kae_spectra_host::memory_limit);
+        time("memory_high", rounds, kae_spectra_host::memory_high);
+        time("swap_limit", rounds, kae_spectra_host::swap_limit);
         time("pressure", rounds, kae_spectra_host::pressure);
         time("cgroup_pressure", rounds, kae_spectra_host::cgroup_pressure);
         time("memory", rounds, kae_spectra_host::memory);

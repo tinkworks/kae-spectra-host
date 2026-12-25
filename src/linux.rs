@@ -1,11 +1,14 @@
 //! Linux: the cpu lines of `/proc/stat` and `/proc/loadavg` (src/procstat.rs), `/proc/meminfo`
-//! (src/meminfo.rs), this process's cgroup v2 (src/cgroup.rs) and the pressure files (src/psi.rs).
+//! (src/meminfo.rs), this process's cgroup (src/cgroup.rs) and the pressure files (src/psi.rs).
 
 use std::fs;
 
 use crate::cgroup::{self, Controller, Place};
 use crate::ticks::{Counters, Ticks, Width};
-use crate::{CgroupLimit, CpuQuota, Error, LoadAverage, Memory, MemoryLimit, Pressure, Psi, meminfo, procstat, psi, sys};
+use crate::{
+    CgroupLimit, CpuQuota, Cpuset, Error, LoadAverage, Memory, MemoryHigh, MemoryLimit, Pressure, Psi, SwapLimit, meminfo, procstat, psi,
+    sys,
+};
 
 /// The host's total (the `cpu` line) and every online core's counters (`cpuN`), by core id.
 pub(crate) fn counters() -> Result<(Ticks, Counters), Error> {
@@ -33,6 +36,18 @@ pub(crate) fn memory_limit() -> Result<CgroupLimit<MemoryLimit>, Error> {
     cgroup::memory_limit(&place(Some(Controller::Memory))?, &|p| fs::read(p))
 }
 
+pub(crate) fn memory_high() -> Result<CgroupLimit<MemoryHigh>, Error> {
+    cgroup::memory_high(&place(Some(Controller::Memory))?, &|p| fs::read(p))
+}
+
+pub(crate) fn swap_limit() -> Result<CgroupLimit<SwapLimit>, Error> {
+    cgroup::swap_limit(&place(Some(Controller::Memory))?, &|p| fs::read(p))
+}
+
+pub(crate) fn cpuset() -> Result<CgroupLimit<Cpuset>, Error> {
+    cgroup::cpuset(&place(Some(Controller::Cpuset))?, &|p| fs::read(p))
+}
+
 pub(crate) fn pressure() -> Result<Psi, Error> {
     let host = |file: &'static str| psi::parse(&read(file)?).map_err(|reason| Error::Parse { file, reason });
     Ok(Psi { cpu: host("/proc/pressure/cpu")?, memory: host("/proc/pressure/memory")?, io: host("/proc/pressure/io")? })
@@ -48,7 +63,7 @@ pub(crate) fn cgroup_pressure() -> Result<Psi, Error> {
     Ok(Psi { cpu: file("cpu.pressure")?, memory: file("memory.pressure")?, io: file("io.pressure")? })
 }
 
-/// This process's cgroup v2 directory.
+/// This process's cgroup directory, on the controller's hierarchy; on cgroup v2 for `None`.
 fn place(controller: Option<Controller>) -> Result<Place, Error> {
     cgroup::place(&read("/proc/self/cgroup")?, &read("/proc/self/mountinfo")?, controller)
 }

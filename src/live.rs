@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use crate::sys;
 use crate::sys::own;
-use crate::{CgroupLimit, CpuTimes, Error, cgroup_pressure, cores, cpu_limit, cpu_times, load_average, memory, memory_limit, pressure};
+use crate::{
+    CgroupLimit, CpuTimes, Error, cgroup_pressure, cores, cpu_limit, cpu_times, cpuset, load_average, memory, memory_high, memory_limit,
+    pressure, swap_limit,
+};
 #[cfg(target_os = "macos")]
 use crate::{Memory, PressureLevel};
 
@@ -353,12 +356,43 @@ fn the_cpu_limit_agrees_with_std() {
     }
     let Some(q) = l.limit else { return };
     assert!(q.cores > 0.0 && (q.cores - q.quota.as_secs_f64() / q.period.as_secs_f64()).abs() < 1e-9, "{q:?}");
-    // std reads the same cpu.max files (under /sys/fs/cgroup) and takes the whole cores of the
+    // std reads the same quota files (under /sys/fs/cgroup) and takes the whole cores of the
     // smallest, at least one, as a bound.
     let std = std::thread::available_parallelism().unwrap().get();
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a positive quota of a few cores")]
     let whole = (q.cores.floor() as usize).max(1);
     assert!(std <= whole, "std says {std}, the quota is {q:?}");
+}
+
+#[test]
+fn the_cpuset_holds_the_cores_std_counts() {
+    let l = cpuset().unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(l, CgroupLimit { limit: None, whole_path: true });
+        return;
+    }
+    let Some(set) = l.limit else { return };
+    let ids: Vec<u32> = cpu_times().unwrap().cores().iter().map(|c| c.id).collect();
+    assert!(set.cpus.iter().all(|c| ids.contains(c)), "{set:?}, online {ids:?}");
+    // std counts this process's affinity, which is within the cpuset.
+    let std = std::thread::available_parallelism().unwrap().get();
+    assert!(std <= set.cpus.len(), "std says {std}, the cpuset is {set:?}");
+}
+
+#[test]
+fn the_soft_limit_and_the_swap_limit_are_read() {
+    let high = memory_high().unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(high, CgroupLimit { limit: None, whole_path: true });
+        assert_eq!(swap_limit().unwrap(), CgroupLimit { limit: None, whole_path: true });
+        return;
+    }
+    assert!(high.limit.is_none_or(|h| h.available <= h.high));
+    match swap_limit() {
+        Ok(l) => assert!(l.limit.is_none_or(|s| s.available <= s.max)),
+        // The memory controller is on cgroup v1: no limit on swap alone.
+        Err(e) => assert!(matches!(e, Error::NoCgroupV2(_)), "{e}"),
+    }
 }
 
 #[test]

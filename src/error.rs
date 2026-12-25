@@ -30,24 +30,27 @@ pub enum Error {
         /// Its `kern_return_t`, or -1 for an answer of the wrong shape.
         code: i32,
     },
-    /// A file of this process's cgroup v2, or of one above it, could not be read. A missing limit file
+    /// A file of this process's cgroup, or of one above it, could not be read. A missing limit file
     /// is not this: it means no limit is set there.
     CgroupRead {
-        /// The file, under the cgroup2 mount.
+        /// The file, under the cgroup mount.
         file: PathBuf,
         /// What the read returned.
         source: io::Error,
     },
-    /// A file of this process's cgroup v2, or of one above it, did not have the expected shape.
+    /// A file of this process's cgroup, or of one above it, did not have the expected shape.
     CgroupParse {
-        /// The file, under the cgroup2 mount.
+        /// The file, under the cgroup mount.
         file: PathBuf,
         /// What was wrong.
         reason: &'static str,
     },
-    /// This process's cgroup v2 directory could not be found, or the controller asked about is on cgroup
-    /// v1 (a v1 or hybrid host), which this crate doesn't read.
+    /// This process's cgroup v2 directory could not be found, or the limit asked about is only cgroup v2's
+    /// and its controller is on v1 (`swap_limit` on a v1 or hybrid host).
     NoCgroupV2(&'static str),
+    /// The controller asked about is on a cgroup v1 hierarchy (a v1 or hybrid host), and this process's
+    /// directory there could not be found.
+    NoCgroupV1(&'static str),
     /// A system value could not be read: the named `sysconf`, `sysctl` or `getloadavg`.
     System(&'static str),
     /// Neither macOS nor Linux; or, for the pressure, not Linux.
@@ -63,6 +66,7 @@ impl fmt::Display for Error {
             Self::CgroupRead { file, source } => write!(f, "reading {}: {source}", file.display()),
             Self::CgroupParse { file, reason } => write!(f, "parsing {}: {reason}", file.display()),
             Self::NoCgroupV2(reason) => write!(f, "no cgroup v2 to read: {reason}"),
+            Self::NoCgroupV1(reason) => write!(f, "no cgroup v1 to read: {reason}"),
             Self::System(name) => write!(f, "{name} gave no usable value"),
             Self::Unsupported => {
                 f.write_str("not read on this platform: the CPU load, memory and cgroup limits on macOS and Linux, pressure on Linux")
@@ -78,6 +82,7 @@ impl std::error::Error for Error {
             Self::Parse { .. }
             | Self::CgroupParse { .. }
             | Self::NoCgroupV2(_)
+            | Self::NoCgroupV1(_)
             | Self::Mach { .. }
             | Self::System(_)
             | Self::Unsupported => None,
