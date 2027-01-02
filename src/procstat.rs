@@ -176,7 +176,7 @@ mod props {
 
     /// A `cpu` line (`id` `None`) or a `cpuN` line with `n` counters.
     fn line(id: Option<u32>, counters: &[u64]) -> String {
-        let name = id.map(|i| i.to_string()).unwrap_or_default();
+        let name = id.map_or_default(|i| i.to_string());
         let nums: Vec<String> = counters.iter().map(u64::to_string).collect();
         format!("cpu{name}  {}\n", nums.join(" "))
     }
