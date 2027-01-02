@@ -19,6 +19,11 @@ spin-cpu = { max-threads = 1 }
 filter = "test(/^live::touching_/)"
 test-group = "touch-memory"
 
+# It compares the host's busy cores with the window before: any test beside it is load in that window.
+[[profile.default.overrides]]
+filter = "test(=live::busy_counts_at_least_what_this_process_spins)"
+threads-required = "num-test-threads"
+
 [[profile.default.overrides]]
 filter = "test(=live::busy_counts_at_least_what_this_process_spins) | test(=live::more_threads_spinning_than_cores_show_as_cpu_pressure)"
 test-group = "spin-cpu"
