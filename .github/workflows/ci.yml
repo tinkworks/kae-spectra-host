@@ -121,6 +121,13 @@ jobs:
         with:
           path: ${{ steps.setup.outputs.deps-path }}
           key: ${{ steps.setup.outputs.deps-key }}
+      # The oldest Rust we promise (`rust-version`), for apps on Rune's version. repo-rules compares the version here with the
+      # promise. Last, so that main's saved toolchain is only the pinned one.
+      - if: ${{ !inputs.test }}
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --target aarch64-apple-darwin
+          cargo +1.99.1 check --locked --target-dir "$RUNNER_TEMP/oldest"
+          cargo +1.99.1 check --locked --target-dir "$RUNNER_TEMP/oldest" --target aarch64-apple-darwin
 
   # No compiling: dependencies, written rules, Cargo.lock, unused dependencies, workflows, shell, spelling.
   policy:

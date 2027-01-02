@@ -3,8 +3,10 @@
 
 [[agree]]
 id = "msrv"
-why = "clippy must lint for the Rust version we promise"
+why = "clippy must lint for the Rust version we promise, and CI must compile with it"
 at = [
     { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
     { file = "clippy.toml", pattern = '^msrv = "(.+)"' },
+    { file = ".github/workflows/ci.yml", pattern = '^ +cargo \+(\d+\.\d+)\.\d+ check --locked ' },
+    { file = "AGENTS.md", pattern = 'cargo \+(\d+\.\d+)\.\d+ check' },
 ]

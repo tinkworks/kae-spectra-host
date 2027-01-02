@@ -39,6 +39,9 @@ cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings  # o
 CI runs on Linux only and lints the macOS glue with `--target aarch64-apple-darwin`; the live tests on
 macOS run where a change to `src/darwin.rs` or `src/sys.rs` is made, on a Mac.
 
+The library is built with the Rust in `rust-toolchain.toml` and promises an older one, `rust-version`, for apps on Rune's
+version. CI compiles it with that one too (`cargo +1.99.1 check`): use nothing newer.
+
 CI also runs `scripts/limits-in-scope.sh`: `examples/limits` in a systemd scope with cgroup v2 limits set, checked against
 them (it needs a v2 host and sudo).
 
